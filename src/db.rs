@@ -1,6 +1,7 @@
 //! SQLite storage for projects, tasks, task-session links, and the last opened project.
 
 use rusqlite::{params, Connection, OptionalExtension};
+use std::collections::HashMap;
 use std::path::Path;
 
 #[derive(Clone, Debug, PartialEq)]
@@ -99,6 +100,13 @@ const SCHEMA: &str = "
         title TEXT NOT NULL,
         cwd TEXT NOT NULL,
         PRIMARY KEY (task_id, agent, session_id)
+    );
+    -- A name the user gave a session in Fleet. The transcript file itself is not changed.
+    CREATE TABLE IF NOT EXISTS session_names (
+        agent TEXT NOT NULL,
+        session_id TEXT NOT NULL,
+        name TEXT NOT NULL,
+        PRIMARY KEY (agent, session_id)
     );
 ";
 
@@ -263,6 +271,43 @@ impl Database {
             params![task_id, agent, session_id],
         )?;
         Ok(())
+    }
+
+    /// Sets the Fleet name of a session. An empty name removes it, so the transcript's name shows again.
+    pub fn set_session_name(
+        &self,
+        agent: &str,
+        session_id: &str,
+        name: &str,
+    ) -> rusqlite::Result<()> {
+        let name = name.trim();
+        if name.is_empty() {
+            self.conn.execute(
+                "DELETE FROM session_names WHERE agent = ?1 AND session_id = ?2",
+                params![agent, session_id],
+            )?;
+        } else {
+            self.conn.execute(
+                "INSERT INTO session_names (agent, session_id, name) VALUES (?1, ?2, ?3)
+                 ON CONFLICT (agent, session_id) DO UPDATE SET name = excluded.name",
+                params![agent, session_id, name],
+            )?;
+        }
+        Ok(())
+    }
+
+    /// All Fleet session names, keyed by (agent key, session id).
+    pub fn session_names(&self) -> rusqlite::Result<HashMap<(String, String), String>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT agent, session_id, name FROM session_names")?;
+        let rows = stmt.query_map([], |r| {
+            Ok((
+                (r.get::<_, String>(0)?, r.get::<_, String>(1)?),
+                r.get::<_, String>(2)?,
+            ))
+        })?;
+        rows.collect()
     }
 }
 

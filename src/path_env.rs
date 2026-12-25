@@ -47,7 +47,14 @@ fn registry_entries() -> Vec<PathBuf> {
         .flatten()
         .flat_map(|path| {
             path.split(';')
-                .map(|entry| expand_vars(entry.trim().trim_matches('"')))
+                .map(|entry| expand_vars(entry.trim()))
+                .flat_map(|expanded| {
+                    // A %PATH% reference expands to a ';'-separated list that can contain stray quotes.
+                    expanded
+                        .split(';')
+                        .map(|dir| dir.trim().trim_matches('"').to_string())
+                        .collect::<Vec<String>>()
+                })
                 .collect::<Vec<String>>()
         })
         .filter(|entry| !entry.is_empty())

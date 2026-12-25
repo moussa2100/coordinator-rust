@@ -26,6 +26,7 @@ pub enum Action {
     /// Links the session at this index in the sidebar list to the task.
     Attach(i64, usize),
     Unlink(i64, Agent, String),
+    RenameSession(Agent, String, String),
     OpenTab(Tab),
     SelectTask(Option<i64>),
 }
@@ -58,6 +59,9 @@ impl AgentApp {
             Action::DeleteTask(id) => self.delete_task(id),
             Action::Attach(id, index) => self.attach_session(id, index),
             Action::Unlink(id, agent, session_id) => self.unlink_session(id, agent, &session_id),
+            Action::RenameSession(agent, session_id, name) => {
+                self.rename_session(agent, &session_id, &name)
+            }
             Action::OpenTab(tab) => self.open_tab(tab),
         }
     }

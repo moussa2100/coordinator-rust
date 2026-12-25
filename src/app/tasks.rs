@@ -11,7 +11,7 @@ pub struct TaskRow {
 }
 
 impl AgentApp {
-    /// Reloads the tasks of the open project, with the sessions linked to each.
+    /// Reloads the tasks of the open project, with the sessions linked to each. Fleet names replace link titles.
     pub(crate) fn reload_tasks(&mut self) {
         let Some(project_id) = self.active_project.as_ref().map(|p| p.id) else {
             self.task_rows.clear();
@@ -19,10 +19,16 @@ impl AgentApp {
             return;
         };
         let tasks = self.db.tasks(project_id).unwrap_or_default();
+        let names = self.db.session_names().unwrap_or_default();
         self.task_rows = tasks
             .into_iter()
             .map(|task| {
-                let sessions = self.db.sessions_for_task(task.id).unwrap_or_default();
+                let mut sessions = self.db.sessions_for_task(task.id).unwrap_or_default();
+                for link in &mut sessions {
+                    if let Some(name) = names.get(&(link.agent.clone(), link.session_id.clone())) {
+                        link.title = name.clone();
+                    }
+                }
                 TaskRow { task, sessions }
             })
             .collect();

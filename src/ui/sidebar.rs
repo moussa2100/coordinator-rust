@@ -145,20 +145,46 @@ fn folder_sessions(ui: &mut egui::Ui, app: &AgentApp, actions: &mut Vec<Action>)
 }
 
 fn session_row(ui: &mut egui::Ui, s: &SessionInfo, index: usize, actions: &mut Vec<Action>) {
+    // While a row is being renamed, the typed name is kept in egui memory under this id.
+    let draft_id = egui::Id::new(("rename-draft", s.agent.key(), s.id.as_str()));
+    let draft: Option<String> = ui.data(|d| d.get_temp(draft_id));
     ui.group(|ui| {
-        ui.strong(s.name.as_str());
-        let folder = if s.cwd.is_empty() {
-            "(unknown folder)"
-        } else {
-            s.cwd.as_str()
-        };
-        ui.label(folder);
-        ui.horizontal(|ui| {
-            ui.weak(age(s.modified));
-            if ui.button("Open").clicked() {
-                actions.push(Action::Open(index));
+        if let Some(mut text) = draft {
+            let edit = ui.text_edit_singleline(&mut text);
+            let enter = edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+            let mut finished = false;
+            ui.horizontal(|ui| {
+                if ui.button("Save").clicked() || enter {
+                    actions.push(Action::RenameSession(s.agent, s.id.clone(), text.clone()));
+                    finished = true;
+                }
+                if ui.button("Cancel").clicked() {
+                    finished = true;
+                }
+            });
+            if finished {
+                ui.data_mut(|d| d.remove::<String>(draft_id));
+            } else {
+                ui.data_mut(|d| d.insert_temp(draft_id, text));
             }
-        });
+        } else {
+            ui.strong(s.name.as_str());
+            let folder = if s.cwd.is_empty() {
+                "(unknown folder)"
+            } else {
+                s.cwd.as_str()
+            };
+            ui.label(folder);
+            ui.horizontal(|ui| {
+                ui.weak(age(s.modified));
+                if ui.button("Open").clicked() {
+                    actions.push(Action::Open(index));
+                }
+                if ui.button("Rename").clicked() {
+                    ui.data_mut(|d| d.insert_temp(draft_id, s.name.clone()));
+                }
+            });
+        }
     });
 }
 

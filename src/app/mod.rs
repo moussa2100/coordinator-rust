@@ -113,9 +113,27 @@ impl AgentApp {
         app
     }
 
-    /// Reloads the session list for the agent and folder currently selected.
+    /// Reloads the session list for the agent and folder currently selected. Fleet names replace transcript names.
     pub(crate) fn refresh(&mut self) {
-        self.sessions = sessions::list_sessions(self.agent, &self.new_cwd);
+        let mut sessions = sessions::list_sessions(self.agent, &self.new_cwd);
+        let names = self.db.session_names().unwrap_or_default();
+        for s in &mut sessions {
+            if let Some(name) = names.get(&(s.agent.key().to_string(), s.id.clone())) {
+                s.name = name.clone();
+            }
+        }
+        self.sessions = sessions;
+    }
+
+    /// Saves a Fleet name for a session. The transcript file is not changed.
+    pub(crate) fn rename_session(&mut self, agent: Agent, session_id: &str, name: &str) {
+        match self.db.set_session_name(agent.key(), session_id, name) {
+            Ok(()) => {
+                self.refresh();
+                self.reload_tasks();
+            }
+            Err(e) => self.status = format!("Could not rename session: {e}"),
+        }
     }
 }
 
