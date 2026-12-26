@@ -3,4 +3,8 @@
 pub mod central;
 pub mod project_window;
 pub mod sidebar;
+pub mod tag_field;
+pub mod task_detail;
 pub mod task_window;
+pub mod theme;
+pub mod toolbar;

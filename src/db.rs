@@ -1,4 +1,4 @@
-//! SQLite storage for projects, tasks, task-session links, and the last opened project.
+//! SQLite storage for projects, tasks, tags, task-session links, and the last opened project.
 
 use rusqlite::{params, Connection, OptionalExtension};
 use std::collections::HashMap;
@@ -14,50 +14,84 @@ pub struct Project {
 /// Task status. It changes only when the user moves a task, never from session activity.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Status {
+    Planned,
     Todo,
-    Doing,
+    InProgress,
+    Canceled,
     Done,
 }
 
 impl Status {
-    pub const ALL: [Status; 3] = [Status::Todo, Status::Doing, Status::Done];
+    /// Board columns, left to right.
+    pub const ALL: [Status; 5] = [
+        Status::Planned,
+        Status::Todo,
+        Status::InProgress,
+        Status::Canceled,
+        Status::Done,
+    ];
 
     pub fn label(self) -> &'static str {
         match self {
+            Status::Planned => "Planned",
             Status::Todo => "To do",
-            Status::Doing => "Doing",
+            Status::InProgress => "In progress",
+            Status::Canceled => "Canceled",
             Status::Done => "Done",
         }
     }
 
     /// The status `delta` columns away, stopping at the first and last column.
     pub fn shift(self, delta: i32) -> Status {
+        let last = Status::ALL.len() as i32 - 1;
         let i = Status::ALL.iter().position(|s| *s == self).unwrap_or(0) as i32;
-        Status::ALL[(i + delta).clamp(0, 2) as usize]
+        Status::ALL[(i + delta).clamp(0, last) as usize]
     }
 
     fn as_db(self) -> &'static str {
         match self {
+            Status::Planned => "planned",
             Status::Todo => "todo",
-            Status::Doing => "doing",
+            Status::InProgress => "in_progress",
+            Status::Canceled => "canceled",
             Status::Done => "done",
         }
     }
 
+    /// Unknown values read as To do. "doing" is the name the first version used for In progress.
     fn from_db(value: &str) -> Status {
         match value {
-            "doing" => Status::Doing,
+            "planned" => Status::Planned,
+            "in_progress" | "doing" => Status::InProgress,
+            "canceled" => Status::Canceled,
             "done" => Status::Done,
             _ => Status::Todo,
         }
     }
 }
 
+/// A task. `id` is the number shown as #id.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Task {
     pub id: i64,
     pub title: String,
     pub status: Status,
+    pub description: String,
+    pub prompt: String,
+    pub jira_ticket: String,
+    pub notes: String,
+    /// Tag names, alphabetical.
+    pub tags: Vec<String>,
+}
+
+/// The text fields of a task. Status, tags and sessions have their own writes.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct TaskText {
+    pub title: String,
+    pub description: String,
+    pub prompt: String,
+    pub jira_ticket: String,
+    pub notes: String,
 }
 
 /// A session linked to a task. `agent` is the stored key: "omp", "pi", or "claude".
@@ -110,6 +144,24 @@ const SCHEMA: &str = "
     );
 ";
 
+/// Schema changes after the first release, in order. Each runs once, in its own transaction.
+/// `PRAGMA user_version` records how many have run, so an ALTER is never repeated.
+const MIGRATIONS: [&str; 1] = ["
+    ALTER TABLE tasks ADD COLUMN description TEXT NOT NULL DEFAULT '';
+    ALTER TABLE tasks ADD COLUMN prompt TEXT NOT NULL DEFAULT '';
+    ALTER TABLE tasks ADD COLUMN jira_ticket TEXT NOT NULL DEFAULT '';
+    ALTER TABLE tasks ADD COLUMN notes TEXT NOT NULL DEFAULT '';
+    CREATE TABLE IF NOT EXISTS tags (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        name TEXT NOT NULL UNIQUE COLLATE NOCASE
+    );
+    CREATE TABLE IF NOT EXISTS task_tags (
+        task_id INTEGER NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+        tag_id INTEGER NOT NULL REFERENCES tags(id) ON DELETE CASCADE,
+        PRIMARY KEY (task_id, tag_id)
+    );
+"];
+
 impl Database {
     pub fn open(path: &Path) -> rusqlite::Result<Self> {
         Self::init(Connection::open(path)?)
@@ -120,10 +172,11 @@ impl Database {
         Self::init(Connection::open_in_memory()?)
     }
 
-    fn init(conn: Connection) -> rusqlite::Result<Self> {
+    fn init(mut conn: Connection) -> rusqlite::Result<Self> {
         // Off by default in SQLite. Needed so deleting a project removes its tasks.
         conn.execute_batch("PRAGMA foreign_keys = ON;")?;
         conn.execute_batch(SCHEMA)?;
+        migrate(&mut conn)?;
         Ok(Self { conn })
     }
 
@@ -188,28 +241,105 @@ impl Database {
         Ok(value.and_then(|v| v.parse().ok()))
     }
 
-    /// Tasks in one project, oldest first.
+    /// Tasks in one project, oldest first, each with its tags.
     pub fn tasks(&self, project_id: i64) -> rusqlite::Result<Vec<Task>> {
-        let mut stmt = self
-            .conn
-            .prepare("SELECT id, title, status FROM tasks WHERE project_id = ?1 ORDER BY id")?;
+        let mut tags = self.task_tags(project_id)?;
+        let mut stmt = self.conn.prepare(
+            "SELECT id, title, status, description, prompt, jira_ticket, notes
+             FROM tasks WHERE project_id = ?1 ORDER BY id",
+        )?;
         let rows = stmt.query_map(params![project_id], |r| {
+            let id: i64 = r.get(0)?;
             let status: String = r.get(2)?;
             Ok(Task {
-                id: r.get(0)?,
+                id,
                 title: r.get(1)?,
                 status: Status::from_db(&status),
+                description: r.get(3)?,
+                prompt: r.get(4)?,
+                jira_ticket: r.get(5)?,
+                notes: r.get(6)?,
+                tags: tags.remove(&id).unwrap_or_default(),
             })
         })?;
         rows.collect()
     }
 
-    pub fn add_task(&self, project_id: i64, title: &str) -> rusqlite::Result<i64> {
+    /// Tag names of each task in a project, alphabetical.
+    fn task_tags(&self, project_id: i64) -> rusqlite::Result<HashMap<i64, Vec<String>>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT tt.task_id, g.name FROM task_tags tt
+             JOIN tags g ON g.id = tt.tag_id
+             JOIN tasks t ON t.id = tt.task_id
+             WHERE t.project_id = ?1
+             ORDER BY g.name COLLATE NOCASE",
+        )?;
+        let rows = stmt.query_map(params![project_id], |r| {
+            Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
+        })?;
+        let mut map: HashMap<i64, Vec<String>> = HashMap::new();
+        for row in rows {
+            let (task_id, name) = row?;
+            map.entry(task_id).or_default().push(name);
+        }
+        Ok(map)
+    }
+
+    /// Names of the tags used by at least one task, alphabetical. Feeds the tag autocomplete.
+    pub fn tag_names(&self) -> rusqlite::Result<Vec<String>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT DISTINCT g.name FROM tags g
+             JOIN task_tags tt ON tt.tag_id = g.id
+             ORDER BY g.name COLLATE NOCASE",
+        )?;
+        let rows = stmt.query_map([], |r| r.get(0))?;
+        rows.collect()
+    }
+
+    pub fn add_task(&self, project_id: i64, title: &str, status: Status) -> rusqlite::Result<i64> {
         self.conn.execute(
-            "INSERT INTO tasks (project_id, title) VALUES (?1, ?2)",
-            params![project_id, title],
+            "INSERT INTO tasks (project_id, title, status) VALUES (?1, ?2, ?3)",
+            params![project_id, title, status.as_db()],
         )?;
         Ok(self.conn.last_insert_rowid())
+    }
+
+    /// Saves the text fields of a task. Status, tags and sessions are changed by their own methods.
+    pub fn update_task_text(&self, task_id: i64, text: &TaskText) -> rusqlite::Result<()> {
+        self.conn.execute(
+            "UPDATE tasks SET title = ?1, description = ?2, prompt = ?3, jira_ticket = ?4, notes = ?5
+             WHERE id = ?6",
+            params![
+                text.title,
+                text.description,
+                text.prompt,
+                text.jira_ticket,
+                text.notes,
+                task_id
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Replaces a task's tags. Names are trimmed; blanks and repeats (ignoring case) are dropped.
+    /// A tag keeps the spelling it was first saved with, so tags are shared across tasks.
+    pub fn set_task_tags(&self, task_id: i64, names: &[String]) -> rusqlite::Result<()> {
+        let tx = self.conn.unchecked_transaction()?;
+        tx.execute("DELETE FROM task_tags WHERE task_id = ?1", params![task_id])?;
+        let mut seen: Vec<&str> = Vec::new();
+        for name in names.iter().map(|n| n.trim()).filter(|n| !n.is_empty()) {
+            if seen.iter().any(|s| s.eq_ignore_ascii_case(name)) {
+                continue;
+            }
+            seen.push(name);
+            tx.execute("INSERT OR IGNORE INTO tags (name) VALUES (?1)", params![name])?;
+            tx.execute(
+                "INSERT OR IGNORE INTO task_tags (task_id, tag_id)
+                 SELECT ?1, id FROM tags WHERE name = ?2",
+                params![task_id, name],
+            )?;
+        }
+        tx.commit()
     }
 
     pub fn set_status(&self, task_id: i64, status: Status) -> rusqlite::Result<()> {
@@ -311,6 +441,18 @@ impl Database {
     }
 }
 
+/// Runs the migrations this database has not applied yet.
+fn migrate(conn: &mut Connection) -> rusqlite::Result<()> {
+    let applied: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+    for (i, sql) in MIGRATIONS.iter().enumerate().skip(applied as usize) {
+        let tx = conn.transaction()?;
+        tx.execute_batch(sql)?;
+        tx.pragma_update(None, "user_version", (i + 1) as i64)?;
+        tx.commit()?;
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -364,8 +506,8 @@ mod tests {
     fn task_sessions_link_to_many_tasks_and_cascade() {
         let db = Database::in_memory().unwrap();
         let p = db.add_project("P", "C:/p").unwrap();
-        let t1 = db.add_task(p.id, "first").unwrap();
-        let t2 = db.add_task(p.id, "second").unwrap();
+        let t1 = db.add_task(p.id, "first", Status::Todo).unwrap();
+        let t2 = db.add_task(p.id, "second", Status::Todo).unwrap();
 
         db.link_session(t1, "pi", "s1", "Title", "C:/p").unwrap();
         db.link_session(t2, "pi", "s1", "Title", "C:/p").unwrap();
@@ -387,9 +529,63 @@ mod tests {
     }
 
     #[test]
+    fn task_fields_and_tags_round_trip() {
+        let db = Database::in_memory().unwrap();
+        let p = db.add_project("P", "C:/p").unwrap();
+        let t = db.add_task(p.id, "ship it", Status::Planned).unwrap();
+        db.update_task_text(
+            t,
+            &TaskText {
+                title: "ship it".into(),
+                description: "why".into(),
+                prompt: "do x".into(),
+                jira_ticket: "ABC-1".into(),
+                notes: "n".into(),
+            },
+        )
+        .unwrap();
+        db.set_task_tags(t, &["Urgent".into(), " urgent ".into(), "".into(), "backend".into()])
+            .unwrap();
+
+        let tasks = db.tasks(p.id).unwrap();
+        let task = &tasks[0];
+        assert_eq!(task.status, Status::Planned);
+        assert_eq!(
+            (task.description.as_str(), task.prompt.as_str(), task.jira_ticket.as_str(), task.notes.as_str()),
+            ("why", "do x", "ABC-1", "n")
+        );
+        assert_eq!(task.tags, vec!["backend".to_string(), "Urgent".to_string()]);
+    }
+
+    #[test]
+    fn existing_database_migrates_and_keeps_old_tasks() {
+        let path = std::env::temp_dir().join(format!("fleet-migrate-{}.db", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        {
+            // The schema before the migrations: no detail columns, and the old "doing" status.
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(SCHEMA).unwrap();
+            conn.execute("INSERT INTO projects (name, path) VALUES ('P', 'C:/p')", []).unwrap();
+            conn.execute("INSERT INTO tasks (project_id, title, status) VALUES (1, 'old', 'doing')", [])
+                .unwrap();
+        }
+        let db = Database::open(&path).unwrap();
+        let p = db.projects().unwrap()[0].id;
+        let tasks = db.tasks(p).unwrap();
+        assert_eq!(tasks[0].title, "old");
+        assert_eq!(tasks[0].status, Status::InProgress);
+        assert!(tasks[0].notes.is_empty());
+        drop(db);
+        // Reopening must not run the migrations again: ALTER TABLE would fail on the second run.
+        Database::open(&path).unwrap();
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
     fn status_shift_stops_at_ends() {
-        assert_eq!(Status::Todo.shift(-1), Status::Todo);
-        assert_eq!(Status::Todo.shift(1), Status::Doing);
+        assert_eq!(Status::Planned.shift(-1), Status::Planned);
+        assert_eq!(Status::Todo.shift(1), Status::InProgress);
+        assert_eq!(Status::Canceled.shift(1), Status::Done);
         assert_eq!(Status::Done.shift(1), Status::Done);
     }
 }

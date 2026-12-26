@@ -57,6 +57,14 @@ impl AgentApp {
         }
     }
 
+    /// Fills the folder field from the system folder dialog. Cancelling leaves it unchanged.
+    pub(crate) fn browse_project_folder(&mut self) {
+        if let Some(path) = crate::folder_dialog::pick_folder() {
+            self.new_project_path = path.display().to_string();
+            self.project_error = None;
+        }
+    }
+
     /// Removes a project from the list. Files on disk are not touched.
     pub(crate) fn remove_project(&mut self, index: usize) {
         let Some(project) = self.projects.get(index).cloned() else {

@@ -93,19 +93,26 @@ impl AgentApp {
         self.persist();
     }
 
-    /// Opens a tab for a new session in the current folder. Under a selected task, the folder's
-    /// existing sessions are recorded so the new transcript can be told apart later.
+    /// Opens a tab for a new session in the current folder, under the sidebar's selected task if any.
     pub(crate) fn new_session(&mut self) {
+        self.open_new_session(self.selected_task);
+    }
+
+    /// Opens a new session under a task from the task window. It is linked once its transcript appears.
+    pub(crate) fn new_task_session(&mut self, task_id: i64) {
+        self.open_new_session(Some(task_id));
+    }
+
+    /// Opens a tab for a new session in the current folder. Under a task, the folder's existing
+    /// sessions are recorded so the new transcript can be told apart later.
+    fn open_new_session(&mut self, task_id: Option<i64>) {
         let cwd = self.new_cwd.trim().to_string();
-        let (task_id, known_ids) = match self.selected_task {
-            Some(id) => (
-                Some(id),
-                sessions::list_sessions(self.agent, &cwd)
-                    .into_iter()
-                    .map(|s| s.id)
-                    .collect(),
-            ),
-            None => (None, Vec::new()),
+        let known_ids = match task_id {
+            Some(_) => sessions::list_sessions(self.agent, &cwd)
+                .into_iter()
+                .map(|s| s.id)
+                .collect(),
+            None => Vec::new(),
         };
         self.open_tab(Tab::new_session(self.agent, cwd, task_id, known_ids));
     }

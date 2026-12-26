@@ -6,7 +6,7 @@ mod tabs;
 mod tasks;
 
 pub use action::Action;
-pub use tasks::TaskRow;
+pub use tasks::{TaskDraft, TaskRow};
 
 use crate::db::{Database, Project};
 use crate::paths::{app_dir, db_path, home_string, store_path};
@@ -14,7 +14,6 @@ use crate::sessions::{self, Agent, SessionInfo};
 use crate::store;
 use crate::tab::{Slot, Tab};
 use crate::ui;
-use crate::ui::task_window::TaskView;
 use eframe::egui;
 use std::collections::HashMap;
 use std::fs;
@@ -41,8 +40,12 @@ pub struct AgentApp {
     pub(crate) project_error: Option<String>,
     pub(crate) task_rows: Vec<TaskRow>,
     pub(crate) show_tasks: bool,
-    pub(crate) task_view: TaskView,
-    pub(crate) new_task_title: String,
+    /// The task whose detail window is open. Its edits stay here until Save.
+    pub(crate) task_detail: Option<TaskDraft>,
+    /// Tags used by any task, for the tag autocomplete.
+    pub(crate) known_tags: Vec<String>,
+    /// The tag the board shows. None shows every task.
+    pub(crate) tag_filter: Option<String>,
     pub(crate) task_error: Option<String>,
     /// Which sidebar session each task's "Attach" picker points at, keyed by task id.
     pub(crate) attach_pick: HashMap<i64, usize>,
@@ -101,8 +104,9 @@ impl AgentApp {
             project_error: None,
             task_rows: Vec::new(),
             show_tasks: false,
-            task_view: TaskView::List,
-            new_task_title: String::new(),
+            task_detail: None,
+            known_tags: Vec::new(),
+            tag_filter: None,
             task_error: None,
             attach_pick: HashMap::new(),
             selected_task: None,
@@ -144,8 +148,10 @@ impl eframe::App for AgentApp {
 
         // Widgets only queue actions; they run after every panel has been drawn.
         let mut actions: Vec<Action> = Vec::new();
+        ui::toolbar::show(ctx, self, &mut actions);
         ui::sidebar::show(ctx, self, &mut actions);
         ui::task_window::show(ctx, self, &mut actions);
+        ui::task_detail::show(ctx, self, &mut actions);
         ui::project_window::show(ctx, self, &mut actions);
         ui::central::show(ctx, self, &mut actions);
         for action in actions {

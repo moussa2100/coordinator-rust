@@ -1,13 +1,24 @@
-//! Tasks of the open project: their linked sessions, the sidebar filter, and task writes.
+//! Tasks of the open project: the board, the task detail editor, the sidebar filter, and task writes.
 
 use super::AgentApp;
-use crate::db::{Status, Task, TaskSession};
+use crate::db::{Status, Task, TaskSession, TaskText};
 use crate::sessions::Agent;
 
-/// A task with the sessions linked to it, cached so the window does not query the database every frame.
+/// A task with the sessions linked to it, cached so the windows do not query the database every frame.
 pub struct TaskRow {
     pub task: Task,
     pub sessions: Vec<TaskSession>,
+}
+
+/// The task editor's text. Written to the database only when the user presses Save.
+#[derive(Clone, Debug)]
+pub struct TaskDraft {
+    /// None for a task that is not saved yet. Saving creates it in `status`.
+    pub task_id: Option<i64>,
+    pub status: Status,
+    pub text: TaskText,
+    /// Tags as typed, separated by commas.
+    pub tags: String,
 }
 
 impl AgentApp {
@@ -20,6 +31,7 @@ impl AgentApp {
         };
         let tasks = self.db.tasks(project_id).unwrap_or_default();
         let names = self.db.session_names().unwrap_or_default();
+        self.known_tags = self.db.tag_names().unwrap_or_default();
         self.task_rows = tasks
             .into_iter()
             .map(|task| {
@@ -49,24 +61,82 @@ impl AgentApp {
         self.reload_tasks();
     }
 
-    pub(crate) fn add_task(&mut self) {
-        let title = self.new_task_title.trim().to_string();
-        let Some(project_id) = self.active_project.as_ref().map(|p| p.id) else {
+    /// Opens the editor for a new task in the column `status`. Nothing is written until Create.
+    pub(crate) fn open_new_task(&mut self, status: Status) {
+        if self.active_project.is_none() {
             self.task_error = Some("Open a project before adding tasks.".to_string());
             return;
+        }
+        self.task_detail = Some(TaskDraft {
+            task_id: None,
+            status,
+            text: TaskText::default(),
+            tags: String::new(),
+        });
+        self.task_error = None;
+    }
+
+    /// Opens the detail editor for a task, filled from its saved values.
+    pub(crate) fn open_task_detail(&mut self, task_id: i64) {
+        let Some(row) = self.task_rows.iter().find(|r| r.task.id == task_id) else {
+            return;
         };
-        if title.is_empty() {
-            self.task_error = Some("Enter a task title.".to_string());
+        let t = &row.task;
+        self.task_detail = Some(TaskDraft {
+            task_id: Some(task_id),
+            status: t.status,
+            text: TaskText {
+                title: t.title.clone(),
+                description: t.description.clone(),
+                prompt: t.prompt.clone(),
+                jira_ticket: t.jira_ticket.clone(),
+                notes: t.notes.clone(),
+            },
+            tags: t.tags.join(", "),
+        });
+        self.task_error = None;
+    }
+
+    /// Writes the open task's fields and tags, creating the task if it is new. A blank title is refused and nothing is written.
+    pub(crate) fn save_task_detail(&mut self) {
+        let Some(draft) = self.task_detail.clone() else {
+            return;
+        };
+        let mut text = draft.text;
+        text.title = text.title.trim().to_string();
+        if text.title.is_empty() {
+            self.task_error = Some("A task needs a title.".to_string());
             return;
         }
-        match self.db.add_task(project_id, &title) {
-            Ok(_) => {
-                self.new_task_title.clear();
-                self.task_error = None;
-                self.reload_tasks();
+        let tags: Vec<String> = draft.tags.split(',').map(str::to_string).collect();
+        let project_id = self.active_project.as_ref().map(|p| p.id);
+        let result = match (draft.task_id, project_id) {
+            (Some(id), _) => self
+                .db
+                .update_task_text(id, &text)
+                .and_then(|()| self.db.set_task_tags(id, &tags)),
+            (None, Some(project_id)) => self
+                .db
+                .add_task(project_id, &text.title, draft.status)
+                .and_then(|id| {
+                    self.db.update_task_text(id, &text)?;
+                    self.db.set_task_tags(id, &tags)
+                }),
+            (None, None) => {
+                self.task_error = Some("Open a project before adding tasks.".to_string());
+                return;
             }
-            Err(e) => self.task_error = Some(format!("Could not add task: {e}")),
+        };
+        if result.is_ok() {
+            match draft.task_id {
+                Some(id) => self.status = format!("Saved task #{id}"),
+                None => {
+                    self.status = "Created task".to_string();
+                    self.task_detail = None;
+                }
+            }
         }
+        self.finish_task_write(result, "save task");
     }
 
     /// Links the sidebar session at `index` to a task. The same session can be linked to other tasks too.
@@ -94,6 +164,9 @@ impl AgentApp {
     /// Deletes the task and its links. The sessions themselves are not deleted.
     pub(crate) fn delete_task(&mut self, task_id: i64) {
         self.attach_pick.remove(&task_id);
+        if self.task_detail.as_ref().is_some_and(|d| d.task_id == Some(task_id)) {
+            self.task_detail = None;
+        }
         let result = self.db.delete_task(task_id);
         self.finish_task_write(result, "delete task");
     }

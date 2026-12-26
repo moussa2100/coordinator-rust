@@ -11,7 +11,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 const DEFAULT_FG: Color32 = Color32::from_rgb(214, 214, 214);
-const DEFAULT_BG: Color32 = Color32::from_rgb(20, 20, 24);
+const DEFAULT_BG: Color32 = crate::ui::theme::BG_TERMINAL;
 const SELECTION_BG: Color32 = Color32::from_rgb(58, 90, 140);
 /// Lines kept above the screen. Kept modest so memory and redraws stay light.
 const SCROLLBACK: usize = 1000;

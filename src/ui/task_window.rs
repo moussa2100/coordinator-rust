@@ -1,19 +1,13 @@
-//! The Tasks window: a list or a status board for the open project, with each task's sessions.
+//! The Tasks window: a Kanban board of the open project's tasks, one column per status.
+//! Click a card to open its detail window.
 
 use crate::app::{Action, AgentApp, TaskRow};
-use crate::db::{Status, TaskSession};
-use crate::sessions::{Agent, SessionInfo};
-use crate::tab::Tab;
+use crate::db::Status;
+use crate::ui::theme;
 use eframe::egui;
-use std::collections::HashMap;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum TaskView {
-    List,
-    Board,
-}
-
-const LIGHT_RED: egui::Color32 = egui::Color32::LIGHT_RED;
+/// Width of one status column on the board, in points.
+const COLUMN_WIDTH: f32 = 230.0;
 
 pub fn show(ctx: &egui::Context, app: &mut AgentApp, actions: &mut Vec<Action>) {
     if !app.show_tasks {
@@ -22,212 +16,156 @@ pub fn show(ctx: &egui::Context, app: &mut AgentApp, actions: &mut Vec<Action>) 
     let mut open = true;
     egui::Window::new("Tasks")
         .open(&mut open)
-        .default_width(720.0)
-        .default_height(480.0)
+        .default_width(1220.0)
+        .default_height(620.0)
         .show(ctx, |ui| window_body(ui, app, actions));
     app.show_tasks = open;
 }
 
-fn window_body(ui: &mut egui::Ui, app: &mut AgentApp, actions: &mut Vec<Action>) {
-    header(ui, app, actions);
-    ui.separator();
-
+fn window_body(ui: &mut egui::Ui, app: &AgentApp, actions: &mut Vec<Action>) {
     if app.active_project.is_none() {
         ui.weak("Open a project to see and add its tasks.");
         return;
     }
-
-    ui.horizontal(|ui| {
-        ui.add(
-            egui::TextEdit::singleline(&mut app.new_task_title)
-                .hint_text("New task title")
-                .desired_width(360.0),
-        );
-        if ui.button("Add task").clicked() {
-            actions.push(Action::AddTask);
-        }
-    });
+    header(ui, app, actions);
     if let Some(err) = app.task_error.as_deref() {
-        ui.colored_label(LIGHT_RED, err);
+        ui.colored_label(theme::DANGER, err);
     }
-    ui.separator();
+    ui.add_space(6.0);
 
-    let view = app.task_view;
-    let rows: &[TaskRow] = &app.task_rows;
-    let sidebar: &[SessionInfo] = &app.sessions;
-    let picks = &mut app.attach_pick;
-    match view {
-        TaskView::List => list(ui, rows, sidebar, picks, actions),
-        TaskView::Board => board(ui, rows, sidebar, picks, actions),
-    }
+    let tag = app.tag_filter.as_deref();
+    let shown: Vec<&TaskRow> = app
+        .task_rows
+        .iter()
+        .filter(|r| in_filter(r, tag))
+        .collect();
+    // Fixed-width columns side by side. The board scrolls sideways if the window is narrower.
+    egui::ScrollArea::horizontal().auto_shrink([false, false]).show(ui, |ui| {
+        ui.horizontal_top(|ui| {
+            for status in Status::ALL {
+                ui.allocate_ui_with_layout(
+                    egui::vec2(COLUMN_WIDTH, ui.available_height()),
+                    egui::Layout::top_down(egui::Align::Min),
+                    |ui| column(ui, status, &shown, actions),
+                );
+            }
+        });
+    });
 }
 
-/// View switch and the name of the open project.
+/// The project name, the task count, and the tag filter.
 fn header(ui: &mut egui::Ui, app: &AgentApp, actions: &mut Vec<Action>) {
     ui.horizontal(|ui| {
-        if ui
-            .selectable_label(app.task_view == TaskView::List, "List")
-            .clicked()
-        {
-            actions.push(Action::SetView(TaskView::List));
-        }
-        if ui
-            .selectable_label(app.task_view == TaskView::Board, "Board")
-            .clicked()
-        {
-            actions.push(Action::SetView(TaskView::Board));
-        }
+        ui.heading(app.active_project.as_ref().map_or("Tasks", |p| p.name.as_str()));
+        ui.label(theme::detail(format!("{} task(s)", app.task_rows.len())));
         ui.separator();
-        match app.active_project.as_ref() {
-            Some(p) => ui.strong(p.name.as_str()),
-            None => ui.weak("No project open"),
-        };
-    });
-}
-
-fn list(
-    ui: &mut egui::Ui,
-    rows: &[TaskRow],
-    sidebar: &[SessionInfo],
-    picks: &mut HashMap<i64, usize>,
-    actions: &mut Vec<Action>,
-) {
-    egui::ScrollArea::vertical().show(ui, |ui| {
-        if rows.is_empty() {
-            ui.weak("No tasks yet. Add one above.");
-        }
-        for row in rows {
-            let pick = picks.entry(row.task.id).or_insert(0);
-            task_card(ui, row, sidebar, pick, actions, false);
-        }
-    });
-}
-
-/// One column per status. Cards move between columns with the < and > buttons.
-fn board(
-    ui: &mut egui::Ui,
-    rows: &[TaskRow],
-    sidebar: &[SessionInfo],
-    picks: &mut HashMap<i64, usize>,
-    actions: &mut Vec<Action>,
-) {
-    ui.columns(3, |cols| {
-        for (c, status) in Status::ALL.iter().enumerate() {
-            let col = &mut cols[c];
-            let in_column = rows.iter().filter(|r| r.task.status == *status);
-            let count = in_column.clone().count();
-            col.strong(format!("{} ({count})", status.label()));
-            col.separator();
-            egui::ScrollArea::vertical()
-                .id_salt(("board_column", c))
-                .show(col, |col| {
-                    for row in in_column {
-                        let pick = picks.entry(row.task.id).or_insert(0);
-                        task_card(col, row, sidebar, pick, actions, true);
-                    }
-                });
-        }
-    });
-}
-
-/// One task: its title, status, linked sessions, and controls.
-fn task_card(
-    ui: &mut egui::Ui,
-    row: &TaskRow,
-    sidebar: &[SessionInfo],
-    pick: &mut usize,
-    actions: &mut Vec<Action>,
-    board: bool,
-) {
-    let id = row.task.id;
-    let status = row.task.status;
-    ui.group(|ui| {
-        ui.strong(row.task.title.as_str());
-        if board {
-            status_arrows(ui, id, status, actions);
-        } else {
-            status_combo(ui, id, status, actions);
-        }
-        for link in &row.sessions {
-            linked_session(ui, id, link, actions);
-        }
-        attach_row(ui, id, sidebar, pick, actions);
-        if ui.small_button("Delete task").clicked() {
-            actions.push(Action::DeleteTask(id));
-        }
-    });
-}
-
-fn status_combo(ui: &mut egui::Ui, id: i64, status: Status, actions: &mut Vec<Action>) {
-    egui::ComboBox::from_id_salt(("status", id))
-        .selected_text(status.label())
-        .show_ui(ui, |ui| {
-            for s in Status::ALL {
-                if ui.selectable_label(s == status, s.label()).clicked() {
-                    actions.push(Action::SetStatus(id, s));
+        ui.label(theme::detail("Tag"));
+        let shown = app.tag_filter.as_deref().unwrap_or("All tags");
+        egui::ComboBox::from_id_salt("tag_filter")
+            .selected_text(shown)
+            .show_ui(ui, |ui| {
+                if ui
+                    .selectable_label(app.tag_filter.is_none(), "All tags")
+                    .clicked()
+                {
+                    actions.push(Action::FilterTag(None));
                 }
+                for tag in all_tags(&app.task_rows) {
+                    let selected = app.tag_filter.as_deref() == Some(tag.as_str());
+                    if ui.selectable_label(selected, tag.as_str()).clicked() {
+                        actions.push(Action::FilterTag(Some(tag)));
+                    }
+                }
+            });
+    });
+}
+
+/// Every tag used in the open project, alphabetical, each once.
+fn all_tags(rows: &[TaskRow]) -> Vec<String> {
+    let mut tags: Vec<String> = rows.iter().flat_map(|r| r.task.tags.iter().cloned()).collect();
+    tags.sort_by_key(|t| t.to_lowercase());
+    tags.dedup_by(|a, b| a.eq_ignore_ascii_case(b));
+    tags
+}
+
+fn in_filter(row: &TaskRow, tag: Option<&str>) -> bool {
+    tag.is_none_or(|t| row.task.tags.iter().any(|x| x.eq_ignore_ascii_case(t)))
+}
+
+/// The icon shown with a status name in the board's column headers.
+fn status_icon(status: Status) -> &'static str {
+    match status {
+        Status::Planned => theme::icon::PLANNED,
+        Status::Todo => theme::icon::TODO,
+        Status::InProgress => theme::icon::IN_PROGRESS,
+        Status::Canceled => theme::icon::CANCELED,
+        Status::Done => theme::icon::DONE,
+    }
+}
+
+/// One status column: its header with a + button that opens the new task form, then the cards.
+fn column(ui: &mut egui::Ui, status: Status, rows: &[&TaskRow], actions: &mut Vec<Action>) {
+    let cards: Vec<&TaskRow> = rows
+        .iter()
+        .copied()
+        .filter(|r| r.task.status == status)
+        .collect();
+    ui.horizontal(|ui| {
+        ui.strong(format!("{} {}", status_icon(status), status.label()));
+        ui.label(theme::detail(cards.len().to_string()));
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if ui.add(theme::primary_button(theme::icon::PLUS)).clicked() {
+                actions.push(Action::NewTask(status));
+            }
+        });
+    });
+    ui.separator();
+    egui::ScrollArea::vertical()
+        .id_salt(("column", status.label()))
+        .show(ui, |ui| {
+            for row in cards {
+                task_card(ui, row, actions);
+                ui.add_space(6.0);
             }
         });
 }
 
-fn status_arrows(ui: &mut egui::Ui, id: i64, status: Status, actions: &mut Vec<Action>) {
-    ui.horizontal(|ui| {
-        if ui.small_button("<").clicked() {
-            actions.push(Action::SetStatus(id, status.shift(-1)));
-        }
-        ui.weak(status.label());
-        if ui.small_button(">").clicked() {
-            actions.push(Action::SetStatus(id, status.shift(1)));
-        }
-    });
-}
-
-fn linked_session(ui: &mut egui::Ui, task_id: i64, link: &TaskSession, actions: &mut Vec<Action>) {
-    ui.horizontal(|ui| {
-        let agent = Agent::from_key(&link.agent);
-        let who = agent.map_or_else(|| link.agent.clone(), |a| a.label().to_string());
-        ui.label(format!("{who} · {}", link.title));
-        if let Some(agent) = agent {
-            if ui.small_button("Open").clicked() {
-                actions.push(Action::OpenTab(Tab::resume(
-                    agent,
-                    &link.session_id,
-                    &link.cwd,
-                    &link.title,
-                )));
+/// One task card: number, Jira ticket, title (click to open), tags, and the move arrows.
+fn task_card(ui: &mut egui::Ui, row: &TaskRow, actions: &mut Vec<Action>) {
+    let task = &row.task;
+    theme::card(ui, |ui| {
+        ui.horizontal(|ui| {
+            ui.label(theme::detail(format!("#{}", task.id)));
+            if !task.jira_ticket.is_empty() {
+                ui.label(theme::detail(task.jira_ticket.as_str()));
             }
-            if ui.small_button("Unlink").clicked() {
-                actions.push(Action::Unlink(task_id, agent, link.session_id.clone()));
-            }
+        });
+        let title = egui::Label::new(egui::RichText::new(task.title.as_str()).strong())
+            .wrap()
+            .sense(egui::Sense::click());
+        if ui.add(title).clicked() {
+            actions.push(Action::OpenTaskDetail(task.id));
         }
-    });
-}
-
-/// Picker of sidebar sessions plus the Attach button that links the chosen one to the task.
-fn attach_row(
-    ui: &mut egui::Ui,
-    id: i64,
-    sidebar: &[SessionInfo],
-    pick: &mut usize,
-    actions: &mut Vec<Action>,
-) {
-    if sidebar.is_empty() {
-        ui.weak("No sessions for this agent in the project folder to attach.");
-        return;
-    }
-    let idx = (*pick).min(sidebar.len() - 1);
-    *pick = idx;
-    ui.horizontal(|ui| {
-        egui::ComboBox::from_id_salt(("attach", id))
-            .width(200.0)
-            .selected_text(sidebar[idx].name.as_str())
-            .show_ui(ui, |ui| {
-                for (i, s) in sidebar.iter().enumerate() {
-                    ui.selectable_value(&mut *pick, i, s.name.as_str());
+        if !task.tags.is_empty() {
+            ui.horizontal_wrapped(|ui| {
+                for tag in &task.tags {
+                    theme::tag_chip(ui, tag);
                 }
             });
-        if ui.small_button("Attach").clicked() {
-            actions.push(Action::Attach(id, idx));
         }
+        ui.horizontal(|ui| {
+            if ui.small_button(theme::icon::MOVE_LEFT).clicked() {
+                actions.push(Action::SetStatus(task.id, task.status.shift(-1)));
+            }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui.small_button(theme::icon::MOVE_RIGHT).clicked() {
+                    actions.push(Action::SetStatus(task.id, task.status.shift(1)));
+                }
+                if ui.small_button(format!("{} Details", theme::icon::DETAILS)).clicked() {
+                    actions.push(Action::OpenTaskDetail(task.id));
+                }
+                ui.label(theme::detail(format!("{} session(s)", row.sessions.len())));
+            });
+        });
     });
 }
