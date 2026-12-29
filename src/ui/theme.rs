@@ -22,6 +22,8 @@ pub const TEXT_WEAK: Color32 = Color32::from_rgb(134, 143, 160);
 pub const ACCENT: Color32 = Color32::from_rgb(88, 139, 240);
 pub const SUCCESS: Color32 = Color32::from_rgb(70, 184, 105);
 pub const DANGER: Color32 = Color32::from_rgb(241, 92, 92);
+/// Waiting for the user: a warning amber.
+pub const WARNING: Color32 = Color32::from_rgb(222, 165, 60);
 
 /// Width of borders and outlines, in points.
 const HAIRLINE: f32 = 1.0;
@@ -82,7 +84,7 @@ pub fn apply(ctx: &egui::Context) {
     visuals.extreme_bg_color = Color32::from_rgb(12, 14, 18);
     visuals.hyperlink_color = ACCENT;
     visuals.error_fg_color = DANGER;
-    visuals.warn_fg_color = Color32::from_rgb(222, 165, 60);
+    visuals.warn_fg_color = WARNING;
     visuals.selection.bg_fill = Color32::from_rgb(45, 75, 130);
     visuals.selection.stroke = Stroke::new(HAIRLINE, ACCENT);
 

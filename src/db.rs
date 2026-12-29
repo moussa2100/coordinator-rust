@@ -48,7 +48,7 @@ impl Status {
         Status::ALL[(i + delta).clamp(0, last) as usize]
     }
 
-    fn as_db(self) -> &'static str {
+    pub(crate) fn as_db(self) -> &'static str {
         match self {
             Status::Planned => "planned",
             Status::Todo => "todo",
@@ -68,6 +68,11 @@ impl Status {
             _ => Status::Todo,
         }
     }
+
+    /// The status with this stored key ("todo", "in_progress", ...). None for any other text.
+    pub fn from_key(value: &str) -> Option<Status> {
+        Status::ALL.into_iter().find(|s| s.as_db() == value)
+    }
 }
 
 /// A task. `id` is the number shown as #id.
@@ -80,6 +85,10 @@ pub struct Task {
     pub prompt: String,
     pub jira_ticket: String,
     pub notes: String,
+    /// Context brief sent to every session started under this task.
+    pub brief: String,
+    /// Folders the task's sessions can read, besides the project folder. In the order added.
+    pub repos: Vec<String>,
     /// Tag names, alphabetical.
     pub tags: Vec<String>,
 }
@@ -92,6 +101,7 @@ pub struct TaskText {
     pub prompt: String,
     pub jira_ticket: String,
     pub notes: String,
+    pub brief: String,
 }
 
 /// A session linked to a task. `agent` is the stored key: "omp", "pi", or "claude".
@@ -100,6 +110,15 @@ pub struct TaskSession {
     pub agent: String,
     pub session_id: String,
     pub title: String,
+    pub cwd: String,
+}
+
+/// A session the command line asked for under a task. The app takes it and opens the tab.
+#[derive(Clone, Debug, PartialEq)]
+pub struct LaunchRequest {
+    pub task_id: i64,
+    /// Stored agent key, such as "claude".
+    pub agent: String,
     pub cwd: String,
 }
 
@@ -146,7 +165,7 @@ const SCHEMA: &str = "
 
 /// Schema changes after the first release, in order. Each runs once, in its own transaction.
 /// `PRAGMA user_version` records how many have run, so an ALTER is never repeated.
-const MIGRATIONS: [&str; 1] = ["
+const MIGRATIONS: [&str; 2] = ["
     ALTER TABLE tasks ADD COLUMN description TEXT NOT NULL DEFAULT '';
     ALTER TABLE tasks ADD COLUMN prompt TEXT NOT NULL DEFAULT '';
     ALTER TABLE tasks ADD COLUMN jira_ticket TEXT NOT NULL DEFAULT '';
@@ -159,6 +178,21 @@ const MIGRATIONS: [&str; 1] = ["
         task_id INTEGER NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
         tag_id INTEGER NOT NULL REFERENCES tags(id) ON DELETE CASCADE,
         PRIMARY KEY (task_id, tag_id)
+    );
+", "
+    ALTER TABLE tasks ADD COLUMN brief TEXT NOT NULL DEFAULT '';
+    -- Extra folders a task's sessions can read, besides the project folder.
+    CREATE TABLE IF NOT EXISTS task_repos (
+        task_id INTEGER NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+        path TEXT NOT NULL,
+        PRIMARY KEY (task_id, path)
+    );
+    -- Sessions requested from the command line. The app takes each one and opens its tab.
+    CREATE TABLE IF NOT EXISTS launch_requests (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        task_id INTEGER NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+        agent TEXT NOT NULL,
+        cwd TEXT NOT NULL
     );
 "];
 
@@ -175,6 +209,8 @@ impl Database {
     fn init(mut conn: Connection) -> rusqlite::Result<Self> {
         // Off by default in SQLite. Needed so deleting a project removes its tasks.
         conn.execute_batch("PRAGMA foreign_keys = ON;")?;
+        // The app and the command line can write at the same time; wait instead of failing.
+        conn.busy_timeout(std::time::Duration::from_secs(5))?;
         conn.execute_batch(SCHEMA)?;
         migrate(&mut conn)?;
         Ok(Self { conn })
@@ -241,11 +277,11 @@ impl Database {
         Ok(value.and_then(|v| v.parse().ok()))
     }
 
-    /// Tasks in one project, oldest first, each with its tags.
     pub fn tasks(&self, project_id: i64) -> rusqlite::Result<Vec<Task>> {
         let mut tags = self.task_tags(project_id)?;
+        let mut repos = self.task_repo_paths(project_id)?;
         let mut stmt = self.conn.prepare(
-            "SELECT id, title, status, description, prompt, jira_ticket, notes
+            "SELECT id, title, status, description, prompt, jira_ticket, notes, brief
              FROM tasks WHERE project_id = ?1 ORDER BY id",
         )?;
         let rows = stmt.query_map(params![project_id], |r| {
@@ -259,6 +295,8 @@ impl Database {
                 prompt: r.get(4)?,
                 jira_ticket: r.get(5)?,
                 notes: r.get(6)?,
+                brief: r.get(7)?,
+                repos: repos.remove(&id).unwrap_or_default(),
                 tags: tags.remove(&id).unwrap_or_default(),
             })
         })?;
@@ -285,6 +323,105 @@ impl Database {
         Ok(map)
     }
 
+    /// Extra folders of each task in a project, in the order they were added.
+    fn task_repo_paths(&self, project_id: i64) -> rusqlite::Result<HashMap<i64, Vec<String>>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT r.task_id, r.path FROM task_repos r
+             JOIN tasks t ON t.id = r.task_id
+             WHERE t.project_id = ?1
+             ORDER BY r.rowid",
+        )?;
+        let rows = stmt.query_map(params![project_id], |r| {
+            Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
+        })?;
+        let mut map: HashMap<i64, Vec<String>> = HashMap::new();
+        for row in rows {
+            let (task_id, path) = row?;
+            map.entry(task_id).or_default().push(path);
+        }
+        Ok(map)
+    }
+
+    /// One task by id, with its tags and folders. None when there is no such task.
+    pub fn task(&self, task_id: i64) -> rusqlite::Result<Option<Task>> {
+        let project_id: Option<i64> = self
+            .conn
+            .query_row(
+                "SELECT project_id FROM tasks WHERE id = ?1",
+                params![task_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let Some(project_id) = project_id else {
+            return Ok(None);
+        };
+        Ok(self.tasks(project_id)?.into_iter().find(|t| t.id == task_id))
+    }
+
+    /// The folder of the project a task belongs to. None when there is no such task.
+    pub fn task_project_folder(&self, task_id: i64) -> rusqlite::Result<Option<String>> {
+        self.conn
+            .query_row(
+                "SELECT p.path FROM tasks t JOIN projects p ON p.id = t.project_id WHERE t.id = ?1",
+                params![task_id],
+                |r| r.get(0),
+            )
+            .optional()
+    }
+
+    /// Replaces a task's extra folders. Blank and repeated paths are dropped; the order given is kept.
+    pub fn set_task_repos(&self, task_id: i64, paths: &[String]) -> rusqlite::Result<()> {
+        let tx = self.conn.unchecked_transaction()?;
+        tx.execute("DELETE FROM task_repos WHERE task_id = ?1", params![task_id])?;
+        let mut seen: Vec<&str> = Vec::new();
+        for path in paths.iter().map(|p| p.trim()).filter(|p| !p.is_empty()) {
+            if seen.contains(&path) {
+                continue;
+            }
+            seen.push(path);
+            tx.execute(
+                "INSERT INTO task_repos (task_id, path) VALUES (?1, ?2)",
+                params![task_id, path],
+            )?;
+        }
+        tx.commit()
+    }
+
+    /// Queues a request to start a session under a task. The app opens it on its next check.
+    pub fn add_launch_request(&self, task_id: i64, agent: &str, cwd: &str) -> rusqlite::Result<i64> {
+        self.conn.execute(
+            "INSERT INTO launch_requests (task_id, agent, cwd) VALUES (?1, ?2, ?3)",
+            params![task_id, agent, cwd],
+        )?;
+        Ok(self.conn.last_insert_rowid())
+    }
+
+    /// Takes every queued launch request, oldest first. Each one is removed as it is read.
+    pub fn take_launch_requests(&self) -> rusqlite::Result<Vec<LaunchRequest>> {
+        let tx = self.conn.unchecked_transaction()?;
+        let rows: Vec<(i64, LaunchRequest)> = {
+            let mut stmt = tx.prepare("SELECT id, task_id, agent, cwd FROM launch_requests ORDER BY id")?;
+            let mapped = stmt.query_map([], |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    LaunchRequest {
+                        task_id: r.get(1)?,
+                        agent: r.get(2)?,
+                        cwd: r.get(3)?,
+                    },
+                ))
+            })?;
+            mapped.collect::<rusqlite::Result<_>>()?
+        };
+        let mut taken = Vec::with_capacity(rows.len());
+        for (id, request) in rows {
+            tx.execute("DELETE FROM launch_requests WHERE id = ?1", params![id])?;
+            taken.push(request);
+        }
+        tx.commit()?;
+        Ok(taken)
+    }
+
     /// Names of the tags used by at least one task, alphabetical. Feeds the tag autocomplete.
     pub fn tag_names(&self) -> rusqlite::Result<Vec<String>> {
         let mut stmt = self.conn.prepare(
@@ -304,17 +441,17 @@ impl Database {
         Ok(self.conn.last_insert_rowid())
     }
 
-    /// Saves the text fields of a task. Status, tags and sessions are changed by their own methods.
     pub fn update_task_text(&self, task_id: i64, text: &TaskText) -> rusqlite::Result<()> {
         self.conn.execute(
-            "UPDATE tasks SET title = ?1, description = ?2, prompt = ?3, jira_ticket = ?4, notes = ?5
-             WHERE id = ?6",
+            "UPDATE tasks SET title = ?1, description = ?2, prompt = ?3, jira_ticket = ?4, notes = ?5, brief = ?6
+             WHERE id = ?7",
             params![
                 text.title,
                 text.description,
                 text.prompt,
                 text.jira_ticket,
                 text.notes,
+                text.brief,
                 task_id
             ],
         )?;
@@ -541,6 +678,7 @@ mod tests {
                 prompt: "do x".into(),
                 jira_ticket: "ABC-1".into(),
                 notes: "n".into(),
+                brief: "brief".into(),
             },
         )
         .unwrap();
@@ -550,6 +688,7 @@ mod tests {
         let tasks = db.tasks(p.id).unwrap();
         let task = &tasks[0];
         assert_eq!(task.status, Status::Planned);
+        assert_eq!(task.brief, "brief");
         assert_eq!(
             (task.description.as_str(), task.prompt.as_str(), task.jira_ticket.as_str(), task.notes.as_str()),
             ("why", "do x", "ABC-1", "n")

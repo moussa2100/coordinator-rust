@@ -52,6 +52,7 @@ fn tab_strip(ui: &mut egui::Ui, app: &AgentApp, actions: &mut Vec<Action>) {
                 .inner_margin(egui::Margin::symmetric(8, 3))
                 .show(ui, |ui| {
                     ui.horizontal(|ui| {
+                        crate::ui::status::tab_badge(ui, app, i);
                         if ui.selectable_label(active, tab.title.as_str()).clicked() {
                             actions.push(Action::Activate(i));
                         }

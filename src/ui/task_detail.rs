@@ -141,6 +141,27 @@ fn body(
                 .desired_width(f32::INFINITY),
         );
     });
+    field(ui, "Context brief. Sent to every session started under this task.", |ui| {
+        ui.add(
+            egui::TextEdit::multiline(&mut draft.text.brief)
+                .desired_rows(4)
+                .desired_width(f32::INFINITY),
+        );
+    });
+    field(ui, "Extra folders. The task's sessions can read them, too.", |ui| {
+        for (index, repo) in draft.repos.iter().enumerate() {
+            ui.horizontal(|ui| {
+                if ui.small_button(format!("{} Remove", theme::icon::CLOSE)).clicked() {
+                    actions.push(Action::RemoveDraftRepo(index));
+                }
+                ui.add(egui::Label::new(repo.as_str()).truncate());
+            });
+        }
+        if ui.button(format!("{} Add folder", theme::icon::PLUS)).clicked() {
+            actions.push(Action::PickDraftRepo);
+        }
+        ui.weak("Brief and folders apply to sessions started after you save.");
+    });
     field(ui, "Prompt", |ui| {
         ui.add(
             egui::TextEdit::multiline(&mut draft.text.prompt)
@@ -241,7 +262,8 @@ fn linked_sessions(ui: &mut egui::Ui, task_id: i64, links: &[TaskSession], actio
             if let Some(agent) = agent {
                 ui.horizontal(|ui| {
                     if ui.button(format!("{} Open", theme::icon::OPEN)).clicked() {
-                        let tab = Tab::resume(agent, &link.session_id, &link.cwd, &link.title);
+                        let mut tab = Tab::resume(agent, &link.session_id, &link.cwd, &link.title);
+                        tab.brief_task = Some(task_id);
                         actions.push(Action::OpenTab(tab));
                     }
                     if ui.small_button(format!("{} Unlink", theme::icon::UNLINK)).clicked() {

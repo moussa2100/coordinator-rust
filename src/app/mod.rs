@@ -1,7 +1,9 @@
 //! Application state and the eframe loop. Behavior lives in the submodules; drawing lives in `ui`.
 
 mod action;
+mod launch;
 mod projects;
+mod runs;
 mod tabs;
 mod tasks;
 
@@ -9,7 +11,9 @@ pub use action::Action;
 pub use tasks::{TaskDraft, TaskRow};
 
 use crate::db::{Database, Project};
+use crate::hooks::RunState;
 use crate::paths::{app_dir, db_path, home_string, store_path};
+use crate::search::SearchState;
 use crate::sessions::{self, Agent, SessionInfo};
 use crate::store;
 use crate::tab::{Slot, Tab};
@@ -18,7 +22,10 @@ use eframe::egui;
 use std::collections::HashMap;
 use std::fs;
 use std::path::PathBuf;
-use std::time::Instant;
+use std::time::{Duration, Instant};
+
+/// How often the task list is re-read, so tasks changed by the command line appear on their own.
+const DB_CHECK_EVERY: Duration = Duration::from_secs(2);
 
 pub struct AgentApp {
     pub(crate) agent: Agent,
@@ -53,13 +60,26 @@ pub struct AgentApp {
     pub(crate) selected_task: Option<i64>,
     /// When pending new sessions were last checked for their transcript.
     pub(crate) last_link: Instant,
+    /// Last state each open run reported, keyed by run key. Used to notice a run that needs the user.
+    pub(crate) run_states: HashMap<String, RunState>,
+    pub(crate) search: SearchState,
+    /// When the task list was last re-read from the database.
+    pub(crate) last_db_check: Instant,
 }
 
 impl AgentApp {
     pub fn new() -> Self {
         let _ = fs::create_dir_all(app_dir());
         let tabs_path = store_path();
-        let saved = store::load(&tabs_path);
+        let mut saved = store::load(&tabs_path);
+        // Tabs saved before run keys existed get one now. The key names the tab's run folder.
+        let mut keyed = false;
+        for tab in &mut saved.tabs {
+            if tab.key.is_empty() {
+                tab.key = crate::tab::new_run_key();
+                keyed = true;
+            }
+        }
         let slots: Vec<Slot> = saved.tabs.iter().map(|_| Slot::Idle).collect();
         let active = saved.active.filter(|&i| i < saved.tabs.len());
 
@@ -111,9 +131,15 @@ impl AgentApp {
             attach_pick: HashMap::new(),
             selected_task: None,
             last_link: Instant::now(),
+            run_states: HashMap::new(),
+            search: SearchState::default(),
+            last_db_check: Instant::now(),
         };
         app.refresh();
         app.reload_tasks();
+        if keyed {
+            app.persist();
+        }
         app
     }
 
@@ -141,10 +167,25 @@ impl AgentApp {
     }
 }
 
+impl AgentApp {
+    /// Re-reads the tasks every `DB_CHECK_EVERY`, so tasks the command line changes show up on their own.
+    fn check_db_changes(&mut self, ctx: &egui::Context) {
+        ctx.request_repaint_after(DB_CHECK_EVERY);
+        if self.last_db_check.elapsed() >= DB_CHECK_EVERY {
+            self.last_db_check = Instant::now();
+            self.reload_tasks();
+            self.poll_launch_requests();
+        }
+    }
+}
+
 impl eframe::App for AgentApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.start_active_tab();
         self.link_pending_sessions(ctx);
+        self.poll_run_states(ctx);
+        self.poll_search();
+        self.check_db_changes(ctx);
 
         // Widgets only queue actions; they run after every panel has been drawn.
         let mut actions: Vec<Action> = Vec::new();

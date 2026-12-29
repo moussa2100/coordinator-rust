@@ -17,6 +17,11 @@ pub fn db_path() -> PathBuf {
     app_dir().join("fleet.db")
 }
 
+/// Folder for one tab's run: launch settings, context brief, status, and the host connection.
+pub fn run_dir(key: &str) -> PathBuf {
+    app_dir().join("runs").join(key)
+}
+
 /// The home folder as text, or empty when it is unknown.
 pub fn home_string() -> String {
     dirs::home_dir()

@@ -81,6 +81,15 @@ impl Agent {
     }
 }
 
+/// Extra options for one launch. Only Claude Code uses them.
+#[derive(Clone, Debug, Default)]
+pub struct Launch {
+    /// Settings file with this run's hooks (`--settings`).
+    pub settings: Option<PathBuf>,
+    /// Extra folders the session may read (`--add-dir`).
+    pub add_dirs: Vec<String>,
+}
+
 #[derive(Clone, Debug)]
 pub struct SessionInfo {
     pub agent: Agent,
@@ -91,33 +100,56 @@ pub struct SessionInfo {
     pub modified: SystemTime,
 }
 
-/// Newest-first sessions for one agent that were recorded in `folder`.
-/// Missing directories yield an empty list. Sessions with no recorded folder are left out,
-/// since they cannot be matched to one.
 pub fn list_sessions(agent: Agent, folder: &str) -> Vec<SessionInfo> {
-    let Some(root) = agent.sessions_root() else {
-        return Vec::new();
-    };
     let wanted = normalize_folder(folder);
     if wanted.is_empty() {
         return Vec::new();
     }
+    let mut sessions = scan_sessions(agent, Some(&wanted));
+    sessions.truncate(200);
+    sessions
+}
+
+/// Newest-first sessions of one agent in every folder. Sessions with no recorded folder keep an empty `cwd`.
+pub fn list_all_sessions(agent: Agent) -> Vec<SessionInfo> {
+    scan_sessions(agent, None)
+}
+
+/// Every transcript of one agent in every folder, as (session id, file path). Ids match `scan_sessions`.
+pub fn transcript_files(agent: Agent) -> Vec<(String, PathBuf)> {
+    transcript_paths(agent)
+        .into_iter()
+        .filter_map(|path| {
+            let (header_id, _) = read_header(&path);
+            let id = transcript_id(agent, &path, header_id)?;
+            Some((id, path))
+        })
+        .collect()
+}
+
+/// Every transcript file of one agent, in any folder.
+fn transcript_paths(agent: Agent) -> Vec<PathBuf> {
+    let Some(root) = agent.sessions_root() else {
+        return Vec::new();
+    };
     let mut files = Vec::new();
     collect_jsonl(&root, 3, &mut files);
+    files
+}
 
-    let mut sessions: Vec<SessionInfo> = files
+/// Newest-first sessions of one agent. With `wanted` (a normalized folder), only those recorded there.
+fn scan_sessions(agent: Agent, wanted: Option<&str>) -> Vec<SessionInfo> {
+    let mut sessions: Vec<SessionInfo> = transcript_paths(agent)
         .into_iter()
         .filter_map(|path| {
             let (header_id, cwd) = read_header(&path);
             // The folder filter runs before the name scan, so only matching files are read in full.
-            let cwd = cwd.filter(|c| normalize_folder(c) == wanted)?;
-            let modified = fs::metadata(&path).ok()?.modified().ok()?;
-            let stem = path.file_stem()?.to_string_lossy().into_owned();
-            // Claude names each transcript after its session id; pi and omp write the id in the header.
-            let id = match agent {
-                Agent::Claude => stem,
-                _ => header_id.unwrap_or(stem),
+            let cwd = match wanted {
+                Some(wanted) => cwd.filter(|c| normalize_folder(c) == wanted)?,
+                None => cwd.unwrap_or_default(),
             };
+            let modified = fs::metadata(&path).ok()?.modified().ok()?;
+            let id = transcript_id(agent, &path, header_id)?;
             let name = session_name(&path).unwrap_or_else(|| id.chars().take(8).collect());
             Some(SessionInfo {
                 agent,
@@ -130,8 +162,17 @@ pub fn list_sessions(agent: Agent, folder: &str) -> Vec<SessionInfo> {
         .collect();
 
     sessions.sort_by_key(|s| std::cmp::Reverse(s.modified));
-    sessions.truncate(200);
     sessions
+}
+
+/// The id a transcript is known by. Claude names each file after its session id; pi and omp
+/// write the id in the header and fall back to the file stem.
+fn transcript_id(agent: Agent, path: &Path, header_id: Option<String>) -> Option<String> {
+    let stem = path.file_stem()?.to_string_lossy().into_owned();
+    Some(match agent {
+        Agent::Claude => stem,
+        _ => header_id.unwrap_or(stem),
+    })
 }
 
 /// The name a transcript should show. Omp writes a `title` record and pi writes a
@@ -202,7 +243,7 @@ fn tidy(text: &str) -> Option<String> {
 }
 
 /// A folder path that compares equal across slash style, trailing slashes, and (on Windows) case.
-fn normalize_folder(path: &str) -> String {
+pub(crate) fn normalize_folder(path: &str) -> String {
     let mut p = path.trim().replace('\\', "/");
     while p.len() > 1 && p.ends_with('/') {
         p.pop();
@@ -254,13 +295,21 @@ fn read_header(path: &Path) -> (Option<String>, Option<String>) {
     (id, cwd)
 }
 
-/// Program and arguments that start the agent, resuming `session_id` when given.
-/// On Windows the agent runs through `cmd /C` so npm-installed `.cmd` shims resolve.
-pub fn command_line(agent: Agent, session_id: Option<&str>) -> (String, Vec<String>) {
+pub fn command_line(agent: Agent, session_id: Option<&str>, launch: &Launch) -> (String, Vec<String>) {
     let mut args = Vec::new();
     // Without this, omp moves a session started in the home folder into a temp directory.
     if agent == Agent::Omp {
         args.push("--allow-home".to_string());
+    }
+    if agent == Agent::Claude {
+        if let Some(settings) = &launch.settings {
+            args.push("--settings".to_string());
+            args.push(settings.display().to_string());
+        }
+        for dir in &launch.add_dirs {
+            args.push("--add-dir".to_string());
+            args.push(dir.clone());
+        }
     }
     if let Some(id) = session_id {
         args.push(agent.resume_flag().to_string());

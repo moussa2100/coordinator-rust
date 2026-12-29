@@ -35,6 +35,13 @@ pub enum Action {
     SelectTask(Option<i64>),
     /// Shows only the tasks with this tag on the board. None shows every task.
     FilterTag(Option<String>),
+    /// Opens the folder dialog and adds the folder to the task being edited.
+    PickDraftRepo,
+    /// Removes the folder at this index from the task being edited.
+    RemoveDraftRepo(usize),
+    /// Searches the agent's past sessions for this text.
+    SearchStart(String),
+    SearchClear,
 }
 
 impl AgentApp {
@@ -73,6 +80,10 @@ impl AgentApp {
             Action::OpenTab(tab) => self.open_tab(tab),
             Action::SelectTask(id) => self.selected_task = id,
             Action::FilterTag(tag) => self.tag_filter = tag,
+            Action::PickDraftRepo => self.pick_draft_repo(),
+            Action::RemoveDraftRepo(index) => self.remove_draft_repo(index),
+            Action::SearchStart(query) => self.start_search(query),
+            Action::SearchClear => self.clear_search(),
         }
     }
 }

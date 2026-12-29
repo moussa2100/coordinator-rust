@@ -5,7 +5,7 @@ use crate::app::{Action, AgentApp, TaskRow};
 use crate::db::TaskSession;
 use crate::sessions::{Agent, SessionInfo};
 use crate::tab::Tab;
-use crate::ui::theme;
+use crate::ui::{status, theme};
 use eframe::egui;
 use std::time::SystemTime;
 
@@ -42,6 +42,10 @@ pub fn show(ctx: &egui::Context, app: &AgentApp, actions: &mut Vec<Action>) {
             ui.separator();
             ui.add_space(4.0);
 
+            // While a search is active, its results replace the session list.
+            if crate::ui::search::show(ui, app, actions) {
+                return;
+            }
             match app.selected_row() {
                 Some(row) => task_sessions(ui, row, actions),
                 None => folder_sessions(ui, app, actions),
@@ -99,12 +103,12 @@ fn task_sessions(ui: &mut egui::Ui, row: &TaskRow, actions: &mut Vec<Action>) {
     }
     egui::ScrollArea::vertical().show(ui, |ui| {
         for link in &row.sessions {
-            task_session_row(ui, link, actions);
+            task_session_row(ui, link, row.task.id, actions);
         }
     });
 }
 
-fn task_session_row(ui: &mut egui::Ui, link: &TaskSession, actions: &mut Vec<Action>) {
+fn task_session_row(ui: &mut egui::Ui, link: &TaskSession, task_id: i64, actions: &mut Vec<Action>) {
     theme::card(ui, |ui| {
         ui.add(egui::Label::new(egui::RichText::new(link.title.as_str()).strong()).truncate());
         let agent = Agent::from_key(&link.agent);
@@ -112,7 +116,8 @@ fn task_session_row(ui: &mut egui::Ui, link: &TaskSession, actions: &mut Vec<Act
         ui.add(egui::Label::new(theme::detail(format!("{who} · {}", link.cwd))).truncate());
         if let Some(agent) = agent {
             if ui.button(format!("{} Open", theme::icon::OPEN)).clicked() {
-                let tab = Tab::resume(agent, &link.session_id, &link.cwd, &link.title);
+                let mut tab = Tab::resume(agent, &link.session_id, &link.cwd, &link.title);
+                tab.brief_task = Some(task_id);
                 actions.push(Action::OpenTab(tab));
             }
         }
@@ -126,12 +131,12 @@ fn folder_sessions(ui: &mut egui::Ui, app: &AgentApp, actions: &mut Vec<Action>)
     ui.add_space(4.0);
     egui::ScrollArea::vertical().show(ui, |ui| {
         for (i, s) in app.sessions.iter().enumerate() {
-            session_row(ui, s, i, actions);
+            session_row(ui, app, s, i, actions);
         }
     });
 }
 
-fn session_row(ui: &mut egui::Ui, s: &SessionInfo, index: usize, actions: &mut Vec<Action>) {
+fn session_row(ui: &mut egui::Ui, app: &AgentApp, s: &SessionInfo, index: usize, actions: &mut Vec<Action>) {
     // While a row is being renamed, the typed name is kept in egui memory under this id.
     let draft_id = egui::Id::new(("rename-draft", s.agent.key(), s.id.as_str()));
     let draft: Option<String> = ui.data(|d| d.get_temp(draft_id));
@@ -155,7 +160,10 @@ fn session_row(ui: &mut egui::Ui, s: &SessionInfo, index: usize, actions: &mut V
                 ui.data_mut(|d| d.insert_temp(draft_id, text));
             }
         } else {
-            ui.add(egui::Label::new(egui::RichText::new(s.name.as_str()).strong()).truncate());
+            ui.horizontal(|ui| {
+                status::session_badge(ui, app, s);
+                ui.add(egui::Label::new(egui::RichText::new(s.name.as_str()).strong()).truncate());
+            });
             let folder = if s.cwd.is_empty() {
                 "(unknown folder)"
             } else {
@@ -179,7 +187,7 @@ fn session_row(ui: &mut egui::Ui, s: &SessionInfo, index: usize, actions: &mut V
     ui.add_space(4.0);
 }
 
-fn age(t: SystemTime) -> String {
+pub(crate) fn age(t: SystemTime) -> String {
     let secs = SystemTime::now()
         .duration_since(t)
         .map(|d| d.as_secs())

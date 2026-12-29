@@ -1,6 +1,7 @@
 //! Open tabs: starting and closing agents, activating tabs, and linking new sessions to tasks.
 
 use super::AgentApp;
+use crate::hooks;
 use crate::paths::home_string;
 use crate::sessions::{self, SessionInfo};
 use crate::store::{self, Saved};
@@ -77,7 +78,10 @@ impl AgentApp {
             return;
         }
         self.tabs.remove(index);
-        // Dropping a live slot ends its agent process.
+        // Closing a tab ends its agent process.
+        if let Some(Slot::Live(term)) = self.slots.get_mut(index) {
+            term.terminate();
+        }
         self.slots.remove(index);
         self.active = if self.tabs.is_empty() {
             None
@@ -117,18 +121,35 @@ impl AgentApp {
         self.open_tab(Tab::new_session(self.agent, cwd, task_id, known_ids));
     }
 
-    /// Spawns the agent for tab `index` inside the app window.
     pub(crate) fn start(&mut self, index: usize) {
-        let Some(tab) = self.tabs.get(index) else {
+        let Some(tab) = self.tabs.get(index).cloned() else {
             return;
         };
-        let (program, args) = sessions::command_line(tab.agent, tab.session_id.as_deref());
+        let task = tab.brief_task.and_then(|id| self.db.task(id).ok().flatten());
+        let setup = match hooks::prepare_run(&tab.key, tab.agent, task.as_ref()) {
+            Ok(setup) => setup,
+            Err(e) => {
+                self.status = e.clone();
+                self.slots[index] = Slot::Failed(e);
+                return;
+            }
+        };
+        let (program, args) =
+            sessions::command_line(tab.agent, tab.session_id.as_deref(), &setup.launch);
         let cwd = if Path::new(&tab.cwd).is_dir() {
             tab.cwd.clone()
         } else {
             home_string()
         };
-        let slot = match EmbeddedTerminal::spawn(&program, &args, &cwd, START_ROWS, START_COLS) {
+        let slot = match EmbeddedTerminal::spawn(
+            &tab.key,
+            &program,
+            &args,
+            &cwd,
+            &setup.env,
+            START_ROWS,
+            START_COLS,
+        ) {
             Ok(term) => Slot::Live(term),
             Err(e) => {
                 self.status = e.clone();

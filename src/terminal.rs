@@ -1,9 +1,9 @@
 //! An agent running inside the app: a pseudo-terminal, a screen model, and an egui view.
 
+use crate::host::{self, HostLaunch};
 use eframe::egui::{self, Color32};
-use portable_pty::{native_pty_system, Child, CommandBuilder, MasterPty, PtyPair, PtySize};
-use crate::path_env;
-use std::io::{Read, Write};
+use std::io::Write;
+use std::net::Shutdown;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Mutex};
@@ -54,10 +54,8 @@ const ANSI: [(u8, u8, u8); 16] = [
 
 pub struct EmbeddedTerminal {
     screen: Arc<Mutex<vt100::Parser>>,
-    /// Bytes queued for the agent. A writer thread drains this so large pastes never block the UI.
+    /// Encoded frames for the host. A writer thread drains this so large pastes never block the UI.
     input: Sender<Vec<u8>>,
-    master: Box<dyn MasterPty + Send>,
-    child: Box<dyn Child + Send + Sync>,
     exited: Arc<AtomicBool>,
     rows: u16,
     cols: u16,
@@ -73,61 +71,50 @@ pub struct EmbeddedTerminal {
 impl EmbeddedTerminal {
     /// Starts `program` in a pseudo-terminal of the given size, inside `cwd`.
     pub fn spawn(
+        key: &str,
         program: &str,
         args: &[String],
         cwd: &str,
+        env: &[(String, String)],
         rows: u16,
         cols: u16,
     ) -> Result<Self, String> {
-        let pair = native_pty_system()
-            .openpty(PtySize {
-                rows,
-                cols,
-                pixel_width: 0,
-                pixel_height: 0,
-            })
-            .map_err(|e| e.to_string())?;
-
-        let mut cmd = CommandBuilder::new(program);
-        cmd.args(args);
-        cmd.cwd(cwd);
-        if let Some(path) = path_env::agent_path() {
-            cmd.env("PATH", path);
-        }
-        let child = pair
-            .slave
-            .spawn_command(cmd)
-            .map_err(|e| format!("could not start {program}: {e}"))?;
-
-        // Dropping the slave end lets the reader see EOF once the agent exits.
-        let PtyPair { master, slave } = pair;
-        drop(slave);
-
-        let mut reader = master.try_clone_reader().map_err(|e| e.to_string())?;
-        let mut writer = master.take_writer().map_err(|e| e.to_string())?;
+        let launch = HostLaunch {
+            program: program.to_string(),
+            args: args.to_vec(),
+            cwd: cwd.to_string(),
+            env: env.to_vec(),
+            rows,
+            cols,
+        };
+        let stream = host::attach_or_start(key, &launch)?;
+        let mut reader = stream.try_clone().map_err(|e| e.to_string())?;
+        let mut writer = stream.try_clone().map_err(|e| e.to_string())?;
 
         let (input, queued) = mpsc::channel::<Vec<u8>>();
+        // The host resizes the agent to this window, so a reattached agent matches it.
+        let _ = input.send(host::resize_frame(rows, cols));
         thread::spawn(move || {
-            for chunk in queued {
-                if writer.write_all(&chunk).and_then(|_| writer.flush()).is_err() {
+            for frame in queued {
+                if writer.write_all(&frame).is_err() {
                     break;
                 }
             }
+            // Closing the socket also ends the reader. The agent keeps running in its host.
+            let _ = writer.shutdown(Shutdown::Both);
         });
 
         let screen = Arc::new(Mutex::new(vt100::Parser::new(rows, cols, SCROLLBACK)));
         let exited = Arc::new(AtomicBool::new(false));
         let (reader_screen, reader_exited) = (Arc::clone(&screen), Arc::clone(&exited));
         thread::spawn(move || {
-            let mut buf = [0u8; 8192];
-            loop {
-                match reader.read(&mut buf) {
-                    Ok(0) | Err(_) => break,
-                    Ok(n) => {
-                        if let Ok(mut parser) = reader_screen.lock() {
-                            parser.process(&buf[..n]);
-                        }
-                    }
+            // EXIT, a closed socket, or an unexpected frame all end the session.
+            while let Ok((kind, payload)) = host::read_frame(&mut reader) {
+                if kind != host::OUTPUT {
+                    break;
+                }
+                if let Ok(mut parser) = reader_screen.lock() {
+                    parser.process(&payload);
                 }
             }
             reader_exited.store(true, Ordering::SeqCst);
@@ -136,8 +123,6 @@ impl EmbeddedTerminal {
         Ok(Self {
             screen,
             input,
-            master,
-            child,
             exited,
             rows,
             cols,
@@ -152,8 +137,13 @@ impl EmbeddedTerminal {
         self.exited.load(Ordering::SeqCst)
     }
 
+    /// Ends the agent process. Used when the user closes the tab.
+    pub fn terminate(&mut self) {
+        let _ = self.input.send(host::frame(host::KILL, &[]));
+    }
+
     fn send(&self, bytes: Vec<u8>) {
-        let _ = self.input.send(bytes);
+        let _ = self.input.send(host::frame(host::INPUT, &bytes));
     }
 
     fn resize(&mut self, rows: u16, cols: u16) {
@@ -162,12 +152,7 @@ impl EmbeddedTerminal {
         }
         self.rows = rows;
         self.cols = cols;
-        let _ = self.master.resize(PtySize {
-            rows,
-            cols,
-            pixel_width: 0,
-            pixel_height: 0,
-        });
+        let _ = self.input.send(host::resize_frame(rows, cols));
         if let Ok(mut parser) = self.screen.lock() {
             parser.set_size(rows, cols);
         }
@@ -513,13 +498,6 @@ impl EmbeddedTerminal {
                 Color32::from_rgb(240, 200, 90),
             );
         }
-    }
-}
-
-impl Drop for EmbeddedTerminal {
-    /// Closing a tab ends its agent process.
-    fn drop(&mut self) {
-        let _ = self.child.kill();
     }
 }
 

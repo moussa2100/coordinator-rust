@@ -19,6 +19,8 @@ pub struct TaskDraft {
     pub text: TaskText,
     /// Tags as typed, separated by commas.
     pub tags: String,
+    /// Extra folders the task's sessions can read. Saved with the rest of the task.
+    pub repos: Vec<String>,
 }
 
 impl AgentApp {
@@ -72,6 +74,7 @@ impl AgentApp {
             status,
             text: TaskText::default(),
             tags: String::new(),
+            repos: Vec::new(),
         });
         self.task_error = None;
     }
@@ -91,13 +94,15 @@ impl AgentApp {
                 prompt: t.prompt.clone(),
                 jira_ticket: t.jira_ticket.clone(),
                 notes: t.notes.clone(),
+                brief: t.brief.clone(),
             },
             tags: t.tags.join(", "),
+            repos: t.repos.clone(),
         });
         self.task_error = None;
     }
 
-    /// Writes the open task's fields and tags, creating the task if it is new. A blank title is refused and nothing is written.
+    /// Writes the open task's fields, tags and folders, creating the task if it is new. A blank title is refused and nothing is written.
     pub(crate) fn save_task_detail(&mut self) {
         let Some(draft) = self.task_detail.clone() else {
             return;
@@ -114,13 +119,15 @@ impl AgentApp {
             (Some(id), _) => self
                 .db
                 .update_task_text(id, &text)
-                .and_then(|()| self.db.set_task_tags(id, &tags)),
+                .and_then(|()| self.db.set_task_tags(id, &tags))
+                .and_then(|()| self.db.set_task_repos(id, &draft.repos)),
             (None, Some(project_id)) => self
                 .db
                 .add_task(project_id, &text.title, draft.status)
                 .and_then(|id| {
                     self.db.update_task_text(id, &text)?;
-                    self.db.set_task_tags(id, &tags)
+                    self.db.set_task_tags(id, &tags)?;
+                    self.db.set_task_repos(id, &draft.repos)
                 }),
             (None, None) => {
                 self.task_error = Some("Open a project before adding tasks.".to_string());
@@ -174,6 +181,30 @@ impl AgentApp {
     pub(crate) fn unlink_session(&mut self, task_id: i64, agent: Agent, session_id: &str) {
         let result = self.db.unlink_session(task_id, agent.key(), session_id);
         self.finish_task_write(result, "unlink session");
+    }
+
+    /// Opens the folder dialog and adds the chosen folder to the task being edited.
+    pub(crate) fn pick_draft_repo(&mut self) {
+        let Some(draft) = self.task_detail.as_mut() else {
+            return;
+        };
+        let Some(path) = crate::folder_dialog::pick_folder() else {
+            return;
+        };
+        let repo = path.display().to_string();
+        if !draft.repos.iter().any(|r| r.trim() == repo.trim()) {
+            draft.repos.push(repo);
+        }
+    }
+
+    /// Removes the folder at `index` from the task being edited.
+    pub(crate) fn remove_draft_repo(&mut self, index: usize) {
+        let Some(draft) = self.task_detail.as_mut() else {
+            return;
+        };
+        if index < draft.repos.len() {
+            draft.repos.remove(index);
+        }
     }
 
     /// Shows a failed task write in the Tasks window, then reloads the tasks either way.
