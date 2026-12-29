@@ -1,6 +1,7 @@
 //! An agent running inside the app: a pseudo-terminal and the screen model the view draws from.
 
 use crate::host::{self, HostLaunch};
+use crate::paths;
 use rune::{Color, Key, Mods};
 use std::io::Write;
 use std::net::Shutdown;
@@ -8,7 +9,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// Lines kept above the screen. Kept modest so memory and redraws stay light.
 const SCROLLBACK: usize = 1000;
@@ -270,12 +271,41 @@ impl EmbeddedTerminal {
         .unwrap_or_default()
     }
 
-    /// Pastes the clipboard text into the agent.
-    pub fn paste_from_clipboard(&mut self) {
+    /// Pastes the clipboard into the agent: an image as a PNG file path, otherwise its text.
+    pub fn paste_from_clipboard(&mut self) -> Result<(), String> {
+        if self.paste_clipboard_image()? {
+            return Ok(());
+        }
         let text = arboard::Clipboard::new()
             .and_then(|mut clip| clip.get_text())
             .unwrap_or_default();
         self.paste_text(&text);
+        Ok(())
+    }
+
+    /// Saves a clipboard image as a PNG file and pastes its path. Claude Code attaches an image
+    /// when it receives an image path, as it does for a dropped file. False when the clipboard
+    /// holds no image.
+    pub fn paste_clipboard_image(&mut self) -> Result<bool, String> {
+        let mut clip = arboard::Clipboard::new().map_err(|e| format!("Could not open the clipboard: {e}"))?;
+        let image = match clip.get_image() {
+            Ok(image) => image,
+            Err(arboard::Error::ContentNotAvailable) => return Ok(false),
+            Err(e) => return Err(format!("Could not read the clipboard image: {e}")),
+        };
+        let png = rune::image::encode_png_rgba8(image.width as u32, image.height as u32, &image.bytes)
+            .map_err(|e| format!("Could not encode the clipboard image: {e}"))?;
+        let dir = paths::app_dir().join("clipboard");
+        std::fs::create_dir_all(&dir).map_err(|e| format!("Could not create {}: {e}", dir.display()))?;
+        let stamp = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis());
+        let file = dir.join(format!("paste-{stamp}.png"));
+        std::fs::write(&file, png).map_err(|e| format!("Could not save {}: {e}", file.display()))?;
+        // A path with spaces is quoted, as a terminal quotes a dropped file. The trailing space
+        // lets the user keep typing after the image.
+        let path = file.display().to_string();
+        let path = if path.contains(' ') { format!("\"{path}\"") } else { path };
+        self.paste_text(&format!("{path} "));
+        Ok(true)
     }
 
     /// Sends pasted text the way a terminal does. If the agent has bracketed paste on,

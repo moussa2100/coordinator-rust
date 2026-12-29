@@ -232,19 +232,38 @@ impl AgentApp {
 
     /// Sends a key to the open agent. False when no agent runs or the key is not one it takes.
     pub(crate) fn terminal_key(&mut self, ev: &KeyEvent) -> bool {
-        match self.active_terminal_mut() {
-            Some(t) => t.key(&ev.key, ev.mods),
-            None => false,
+        let ctrl_v = matches!(ev.key, rune::Key::Command('v')) && (ev.mods.ctrl || ev.mods.cmd) && !ev.mods.alt;
+        let Some(t) = self.active_terminal_mut() else {
+            return false;
+        };
+        if ctrl_v {
+            // An image on the clipboard is pasted here. Otherwise this returns false and the
+            // window's paste sends the text.
+            return match t.paste_clipboard_image() {
+                Ok(pasted) => pasted,
+                Err(e) => {
+                    self.status = e;
+                    false
+                }
+            };
         }
+        t.key(&ev.key, ev.mods)
     }
 
     /// Right-click in the terminal: copies the selection if there is one, otherwise pastes the clipboard.
     pub(crate) fn terminal_context_click(&mut self, tx: &mut Tx) {
-        if let Some(t) = self.active_terminal_mut() {
-            match t.take_selection_text() {
-                Some(text) => tx.copy(text),
+        let result = match self.active_terminal_mut() {
+            Some(t) => match t.take_selection_text() {
+                Some(text) => {
+                    tx.copy(text);
+                    Ok(())
+                }
                 None => t.paste_from_clipboard(),
-            }
+            },
+            None => Ok(()),
+        };
+        if let Err(e) = result {
+            self.status = e;
         }
     }
 

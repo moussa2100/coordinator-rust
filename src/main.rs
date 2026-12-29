@@ -22,6 +22,9 @@ mod ui;
 use app::AgentApp;
 use rune::AppSpec;
 
+/// The taskbar and title bar icon. Windows shows it on open windows and in Alt+Tab.
+const APP_ICON: &[u8] = include_bytes!("../assets/fleet-icon.png");
+
 fn main() {
     // Helper modes run instead of the window: the hook and run host that Claude Code and the app start,
     // and the command line that agents call to create tasks and sessions.
@@ -34,6 +37,8 @@ fn main() {
     if let Some(code) = cli::run(&args) {
         std::process::exit(code);
     }
+
+    rune::set_app_icon(APP_ICON).expect("assets/fleet-icon.png is a valid image");
 
     let spec = AppSpec {
         fonts: &[ui::theme::ICON_FONT],
