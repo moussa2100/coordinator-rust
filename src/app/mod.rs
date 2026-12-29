@@ -18,7 +18,7 @@ use crate::sessions::{self, Agent, SessionInfo};
 use crate::store;
 use crate::tab::{Slot, Tab};
 use crate::terminal::EmbeddedTerminal;
-use crate::ui::terminal_view::{CELL_H, CELL_W};
+use crate::ui::terminal_view::{cell_w, CELL_H};
 use rune::{KeyEvent, TextEdit, Tx};
 use std::collections::HashMap;
 use std::fs;
@@ -282,7 +282,7 @@ impl AgentApp {
     pub(crate) fn fit_terminal(&mut self) -> bool {
         let (width, height) = self.term_area;
         let rows = (height / CELL_H).floor().max(0.0) as u16;
-        let cols = (width / CELL_W).floor().max(0.0) as u16;
+        let cols = (width / cell_w()).floor().max(0.0) as u16;
         match self.active_terminal_mut() {
             Some(t) => {
                 let before = t.size();

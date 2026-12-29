@@ -6,9 +6,15 @@ use crate::ui::theme::{self, Palette, MONO};
 use rune::{col, el, grid, text, Color, Drag, El, GridRow, KeyEvent, Phase, PointerButton, Span, Tx};
 use std::rc::Rc;
 
-/// Width and height of one terminal cell, in points, for the 13 px monospace font.
-pub const CELL_W: f32 = 7.8;
+/// Height of one terminal cell, in points, for the 13 px monospace font.
 pub const CELL_H: f32 = 17.0;
+
+/// Width of one terminal cell, in points: the advance of the monospace font. Each row's text
+/// advances by the font, not by the grid's cell width, so the caret, fills and mouse picks must use
+/// this same width or they drift away from the text across a line.
+pub fn cell_w() -> f32 {
+    rune::text::advance("0", MONO)
+}
 
 /// The default text colour of the terminal, before the agent sets its own.
 const DEFAULT_FG: u32 = 0xd6d8df;
@@ -25,7 +31,7 @@ pub fn view(p: &Palette, term: &EmbeddedTerminal) -> El {
         .with_screen(|screen| screen_rows(screen, term.selection(), p))
         .unwrap_or_default();
 
-    let mut screen = grid(cols, CELL_W, CELL_H, rows).key("screen");
+    let mut screen = grid(cols, cell_w(), CELL_H, rows).key("screen");
     if let Some((crow, ccol)) = cursor {
         screen = screen.grid_caret(ccol, crow).grid_caret_color(p.text.alpha(0.6));
     }
@@ -166,7 +172,7 @@ fn in_selection(row: u16, col: u16, (start, end): Selection) -> bool {
 
 /// The screen cell under a point inside the terminal, clamped to a screen of `size` (rows, cols).
 pub fn cell_at(x: f32, y: f32, (rows, cols): (u16, u16)) -> Pos {
-    let col = (x / CELL_W).floor().clamp(0.0, f32::from(cols.saturating_sub(1))) as u16;
+    let col = (x / cell_w()).floor().clamp(0.0, f32::from(cols.saturating_sub(1))) as u16;
     let row = (y / CELL_H).floor().clamp(0.0, f32::from(rows.saturating_sub(1))) as u16;
     (row, col)
 }
