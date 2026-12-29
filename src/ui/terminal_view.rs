@@ -39,7 +39,7 @@ pub fn view(p: &Palette, term: &EmbeddedTerminal) -> El {
         .min_h(0.0)
         .focusable(true)
         .pointer_buttons([PointerButton::Secondary])
-        .on_layout(|s: &mut AgentApp, rect: [f32; 4]| s.fit_terminal(rect[2], rect[3]))
+        .on_layout(|s: &mut AgentApp, rect: [f32; 4]| s.term_area = (rect[2], rect[3]))
         .on_drag(drag_terminal)
         .on_wheel(|s: &mut AgentApp, wheel, _tx: &mut Tx| {
             if let Some(t) = s.active_terminal_mut() {

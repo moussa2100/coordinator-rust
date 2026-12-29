@@ -85,6 +85,8 @@ pub struct AgentApp {
     pub(crate) last_db_check: Instant,
     /// Set when a tab opens or is shown, so the terminal takes the keyboard once it is live.
     pub(crate) focus_pending: bool,
+    /// Width and height in points of the terminal area, from its last layout.
+    pub(crate) term_area: (f32, f32),
 }
 
 impl AgentApp {
@@ -158,6 +160,7 @@ impl AgentApp {
             last_run_check: Instant::now(),
             last_db_check: Instant::now(),
             focus_pending: true,
+            term_area: (0.0, 0.0),
         };
         app.refresh();
         app.reload_tasks();
@@ -255,12 +258,19 @@ impl AgentApp {
         }
     }
 
-    /// Sizes the open agent's screen to the area the terminal view was given.
-    pub(crate) fn fit_terminal(&mut self, width: f32, height: f32) {
+    /// Sizes the open agent's screen to the terminal area. Runs on every poll, so a terminal
+    /// that starts or is shown later gets the same size. Returns true when the size changed.
+    pub(crate) fn fit_terminal(&mut self) -> bool {
+        let (width, height) = self.term_area;
         let rows = (height / CELL_H).floor().max(0.0) as u16;
         let cols = (width / CELL_W).floor().max(0.0) as u16;
-        if let Some(t) = self.active_terminal_mut() {
-            t.resize(rows, cols);
+        match self.active_terminal_mut() {
+            Some(t) => {
+                let before = t.size();
+                t.resize(rows, cols);
+                t.size() != before
+            }
+            None => false,
         }
     }
 
@@ -279,6 +289,7 @@ impl AgentApp {
         tx.wake_after(tick);
 
         let mut changed = self.start_active_tab();
+        changed |= self.fit_terminal();
         changed |= self.link_pending_sessions();
         changed |= self.poll_run_states();
         changed |= self.check_db_changes();
