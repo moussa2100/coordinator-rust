@@ -20,9 +20,9 @@ mod terminal;
 mod ui;
 
 use app::AgentApp;
-use eframe::egui;
+use rune::AppSpec;
 
-fn main() -> eframe::Result {
+fn main() {
     // Helper modes run instead of the window: the hook and run host that Claude Code and the app start,
     // and the command line that agents call to create tasks and sessions.
     let args: Vec<String> = std::env::args().collect();
@@ -35,18 +35,10 @@ fn main() -> eframe::Result {
         std::process::exit(code);
     }
 
-    let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_inner_size([1280.0, 760.0])
-            .with_title("Fleet"),
-        ..Default::default()
+    let spec = AppSpec {
+        fonts: &[ui::theme::ICON_FONT],
+        poll: Some(app::poll),
+        ..AppSpec::new("Fleet", (1280.0, 760.0), AgentApp::new, ui::view)
     };
-    eframe::run_native(
-        "Fleet",
-        options,
-        Box::new(|cc| {
-            ui::theme::apply(&cc.egui_ctx);
-            Ok(Box::new(AgentApp::new()))
-        }),
-    )
+    rune::run(spec);
 }

@@ -7,7 +7,6 @@ use crate::sessions::{self, SessionInfo};
 use crate::store::{self, Saved};
 use crate::tab::{Slot, Tab};
 use crate::terminal::EmbeddedTerminal;
-use eframe::egui;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
@@ -45,11 +44,15 @@ impl AgentApp {
             }
         };
         self.active = Some(index);
+        self.show_board = false;
+        self.focus_pending = true;
         self.persist();
     }
 
     pub(crate) fn activate_tab(&mut self, index: usize) {
         self.active = Some(index);
+        self.show_board = false;
+        self.focus_pending = true;
         self.persist();
     }
 
@@ -102,7 +105,7 @@ impl AgentApp {
         self.open_new_session(self.selected_task);
     }
 
-    /// Opens a new session under a task from the task window. It is linked once its transcript appears.
+    /// Opens a new session under a task from the task editor. It is linked once its transcript appears.
     pub(crate) fn new_task_session(&mut self, task_id: i64) {
         self.open_new_session(Some(task_id));
     }
@@ -160,12 +163,17 @@ impl AgentApp {
     }
 
     /// The active tab's agent starts on first view, so restored tabs do not all launch at once.
-    pub(crate) fn start_active_tab(&mut self) {
-        if let Some(i) = self
+    /// Returns true when an agent was started.
+    pub(crate) fn start_active_tab(&mut self) -> bool {
+        match self
             .active
             .filter(|&i| matches!(self.slots.get(i), Some(Slot::Idle)))
         {
-            self.start(i);
+            Some(i) => {
+                self.start(i);
+                true
+            }
+            None => false,
         }
     }
 
@@ -176,16 +184,14 @@ impl AgentApp {
             .any(|t| t.task_id.is_some() && t.session_id.is_none())
     }
 
-    /// Checks pending new sessions every `LINK_EVERY` and keeps the window repainting until none remain.
-    pub(crate) fn link_pending_sessions(&mut self, ctx: &egui::Context) {
-        if !self.pending_links() {
-            return;
+    /// Checks pending new sessions every `LINK_EVERY`. Returns true when a check ran, so the view refreshes.
+    pub(crate) fn link_pending_sessions(&mut self) -> bool {
+        if !self.pending_links() || self.last_link.elapsed() < LINK_EVERY {
+            return false;
         }
-        ctx.request_repaint_after(LINK_EVERY);
-        if self.last_link.elapsed() >= LINK_EVERY {
-            self.last_link = Instant::now();
-            self.sync_new_sessions();
-        }
+        self.last_link = Instant::now();
+        self.sync_new_sessions();
+        true
     }
 
     /// Links each pending new session to its task once its transcript appears.

@@ -1,7 +1,7 @@
-//! An agent running inside the app: a pseudo-terminal, a screen model, and an egui view.
+//! An agent running inside the app: a pseudo-terminal and the screen model the view draws from.
 
 use crate::host::{self, HostLaunch};
-use eframe::egui::{self, Color32};
+use rune::{Color, Key, Mods};
 use std::io::Write;
 use std::net::Shutdown;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -10,13 +10,8 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
-const DEFAULT_FG: Color32 = Color32::from_rgb(214, 214, 214);
-const DEFAULT_BG: Color32 = crate::ui::theme::BG_TERMINAL;
-const SELECTION_BG: Color32 = Color32::from_rgb(58, 90, 140);
 /// Lines kept above the screen. Kept modest so memory and redraws stay light.
 const SCROLLBACK: usize = 1000;
-/// How often the window redraws while an agent is running, so output appears without input.
-const REPAINT_EVERY: Duration = Duration::from_millis(33);
 /// Two Escape presses within this window count as a double press.
 const DOUBLE_ESCAPE_WINDOW: Duration = Duration::from_millis(500);
 /// Ctrl+U: deletes the input line. Sent on a double Escape to clear the agent's input.
@@ -28,9 +23,9 @@ const PASTE_START: &[u8] = b"\x1b[200~";
 const PASTE_END: &[u8] = b"\x1b[201~";
 
 /// A (row, column) position on the visible screen.
-type Pos = (u16, u16);
+pub type Pos = (u16, u16);
 /// Selection endpoints: where the drag started and where it is now.
-type Selection = (Pos, Pos);
+pub type Selection = (Pos, Pos);
 
 /// The 16 ANSI colors, matching common dark terminal palettes.
 const ANSI: [(u8, u8, u8); 16] = [
@@ -57,6 +52,8 @@ pub struct EmbeddedTerminal {
     /// Encoded frames for the host. A writer thread drains this so large pastes never block the UI.
     input: Sender<Vec<u8>>,
     exited: Arc<AtomicBool>,
+    /// Set when new output has been read, so the window knows to redraw.
+    dirty: Arc<AtomicBool>,
     rows: u16,
     cols: u16,
     selection: Option<Selection>,
@@ -106,7 +103,9 @@ impl EmbeddedTerminal {
 
         let screen = Arc::new(Mutex::new(vt100::Parser::new(rows, cols, SCROLLBACK)));
         let exited = Arc::new(AtomicBool::new(false));
-        let (reader_screen, reader_exited) = (Arc::clone(&screen), Arc::clone(&exited));
+        let dirty = Arc::new(AtomicBool::new(false));
+        let (reader_screen, reader_exited, reader_dirty) =
+            (Arc::clone(&screen), Arc::clone(&exited), Arc::clone(&dirty));
         thread::spawn(move || {
             // EXIT, a closed socket, or an unexpected frame all end the session.
             while let Ok((kind, payload)) = host::read_frame(&mut reader) {
@@ -116,14 +115,17 @@ impl EmbeddedTerminal {
                 if let Ok(mut parser) = reader_screen.lock() {
                     parser.process(&payload);
                 }
+                reader_dirty.store(true, Ordering::SeqCst);
             }
             reader_exited.store(true, Ordering::SeqCst);
+            reader_dirty.store(true, Ordering::SeqCst);
         });
 
         Ok(Self {
             screen,
             input,
             exited,
+            dirty,
             rows,
             cols,
             selection: None,
@@ -133,8 +135,18 @@ impl EmbeddedTerminal {
         })
     }
 
+    /// The screen size as (rows, cols).
+    pub fn size(&self) -> (u16, u16) {
+        (self.rows, self.cols)
+    }
+
     pub fn exited(&self) -> bool {
         self.exited.load(Ordering::SeqCst)
+    }
+
+    /// True once after new output or an exit, so the caller can redraw only when something changed.
+    pub fn take_dirty(&self) -> bool {
+        self.dirty.swap(false, Ordering::SeqCst)
     }
 
     /// Ends the agent process. Used when the user closes the tab.
@@ -146,7 +158,8 @@ impl EmbeddedTerminal {
         let _ = self.input.send(host::frame(host::INPUT, &bytes));
     }
 
-    fn resize(&mut self, rows: u16, cols: u16) {
+    /// Sizes the pseudo-terminal and the screen model to `rows` by `cols`. Does nothing when unchanged.
+    pub fn resize(&mut self, rows: u16, cols: u16) {
         if rows == 0 || cols == 0 || (rows, cols) == (self.rows, self.cols) {
             return;
         }
@@ -158,9 +171,20 @@ impl EmbeddedTerminal {
         }
     }
 
-    fn with_screen<T>(&self, f: impl FnOnce(&vt100::Screen) -> T) -> Option<T> {
+    /// Runs `f` on the visible screen. None when the screen lock is poisoned.
+    pub fn with_screen<T>(&self, f: impl FnOnce(&vt100::Screen) -> T) -> Option<T> {
         let parser = self.screen.lock().ok()?;
         Some(f(parser.screen()))
+    }
+
+    /// Lines the view is scrolled back from the live bottom. 0 follows the agent.
+    pub fn scroll(&self) -> usize {
+        self.scroll
+    }
+
+    /// The current selection, if any, with its start before its end.
+    pub fn selection(&self) -> Option<Selection> {
+        self.selection.map(|(a, b)| if a <= b { (a, b) } else { (b, a) })
     }
 
     /// Moves the view to `lines` above the bottom. The parser clamps it to the history it has.
@@ -176,125 +200,41 @@ impl EmbeddedTerminal {
         }
     }
 
-    /// Fills the available area, sizes the pseudo-terminal to match, and handles mouse and keyboard.
-    pub fn show(&mut self, ui: &mut egui::Ui) {
-        if !self.exited() {
-            ui.ctx().request_repaint_after(REPAINT_EVERY);
+    /// Mouse wheel: `dy` is the wheel movement in points, positive for scrolling up into older output.
+    pub fn wheel(&mut self, dy: f32, line_h: f32) {
+        if dy == 0.0 {
+            return;
         }
-
-        let font = egui::FontId::monospace(14.0);
-        let (cell_w, cell_h) = ui.fonts(|f| (f.glyph_width(&font, 'M'), f.row_height(&font)));
-        let avail = ui.available_size();
-        let cols = ((avail.x / cell_w).floor() as u16).max(20);
-        let rows = ((avail.y / cell_h).floor() as u16).max(5);
-        self.resize(rows, cols);
-
-        let (rect, response) = ui.allocate_exact_size(
-            egui::vec2(cols as f32 * cell_w, rows as f32 * cell_h),
-            egui::Sense::click_and_drag(),
-        );
-
-        // Mouse wheel scrolls the history. Wheel movement under one line is carried over.
-        if response.hovered() {
-            let dy = ui.input(|i| i.raw_scroll_delta.y);
-            if dy != 0.0 {
-                self.scroll_acc += dy / cell_h;
-                let lines = self.scroll_acc.trunc();
-                if lines != 0.0 {
-                    self.scroll_acc -= lines;
-                    // Positive wheel movement is scrolling up, into older output.
-                    let target = (self.scroll as f32 + lines).max(0.0) as usize;
-                    self.set_scroll(target);
-                }
-            }
+        self.scroll_acc += dy / line_h;
+        let lines = self.scroll_acc.trunc();
+        if lines != 0.0 {
+            self.scroll_acc -= lines;
+            let target = (self.scroll as f32 + lines).max(0.0) as usize;
+            self.set_scroll(target);
         }
-
-        // Left-drag selects text. A plain click clears the selection.
-        if response.drag_started() {
-            if let Some(pos) = response.interact_pointer_pos() {
-                let p = self.cell_at(pos, rect, cell_w, cell_h);
-                self.selection = Some((p, p));
-            }
-        } else if response.dragged() {
-            if let (Some(pos), Some((anchor, _))) = (response.interact_pointer_pos(), self.selection) {
-                let p = self.cell_at(pos, rect, cell_w, cell_h);
-                self.selection = Some((anchor, p));
-            }
-        }
-        if response.clicked() {
-            self.selection = None;
-            response.request_focus();
-        }
-
-        // Right-click copies the selection if there is one, otherwise pastes the clipboard.
-        if response.secondary_clicked() {
-            let copied = self
-                .selection
-                .take()
-                .map(|sel| self.selected_text(sel))
-                .filter(|t| !t.is_empty());
-            match copied {
-                Some(text) => set_clipboard(&text),
-                None => {
-                    self.set_scroll(0);
-                    self.paste_from_clipboard();
-                }
-            }
-        }
-
-        // Give the terminal focus whenever no other widget holds it, so typing goes to the agent.
-        if ui.memory(|m| m.focused().is_none()) {
-            response.request_focus();
-        }
-        let focused = response.has_focus();
-        if focused {
-            // Keep Tab and arrow keys for the agent instead of egui focus navigation.
-            ui.memory_mut(|m| {
-                m.set_focus_lock_filter(
-                    response.id,
-                    egui::EventFilter {
-                        tab: true,
-                        horizontal_arrows: true,
-                        vertical_arrows: true,
-                        escape: true,
-                    },
-                )
-            });
-            // Typing or pasting jumps back to the live bottom, as in a normal terminal.
-            let typed = ui.input(|i| {
-                i.events.iter().any(|e| {
-                    matches!(
-                        e,
-                        egui::Event::Text(_)
-                            | egui::Event::Paste(_)
-                            | egui::Event::Key { pressed: true, .. }
-                    )
-                })
-            });
-            if typed {
-                self.set_scroll(0);
-            }
-            self.handle_input(ui);
-        }
-
-        let selection = self.ordered_selection();
-        self.paint(ui, rect, &font, cell_w, cell_h, focused, selection);
     }
 
-    /// The selection with its start before its end, in reading order.
-    fn ordered_selection(&self) -> Option<Selection> {
-        self.selection.map(|(a, b)| if a <= b { (a, b) } else { (b, a) })
+    /// Starts a selection at `pos`. A plain click (no drag) clears it on release.
+    pub fn select_start(&mut self, pos: Pos) {
+        self.selection = Some((pos, pos));
     }
 
-    /// Maps a pointer position to the screen cell under it, clamped to the screen.
-    fn cell_at(&self, pos: egui::Pos2, rect: egui::Rect, cell_w: f32, cell_h: f32) -> Pos {
-        let col = ((pos.x - rect.min.x) / cell_w)
-            .floor()
-            .clamp(0.0, (self.cols - 1) as f32) as u16;
-        let row = ((pos.y - rect.min.y) / cell_h)
-            .floor()
-            .clamp(0.0, (self.rows - 1) as f32) as u16;
-        (row, col)
+    /// Extends the selection to `pos`, keeping its start.
+    pub fn select_to(&mut self, pos: Pos) {
+        if let Some((anchor, _)) = self.selection {
+            self.selection = Some((anchor, pos));
+        }
+    }
+
+    pub fn clear_selection(&mut self) {
+        self.selection = None;
+    }
+
+    /// The selected text, or None when nothing is selected. Clears the selection.
+    pub fn take_selection_text(&mut self) -> Option<String> {
+        let sel = self.selection.take()?;
+        let text = self.selected_text(sel);
+        (!text.is_empty()).then_some(text)
     }
 
     /// The text inside a selection. Each line has its trailing spaces removed.
@@ -330,7 +270,8 @@ impl EmbeddedTerminal {
         .unwrap_or_default()
     }
 
-    fn paste_from_clipboard(&self) {
+    /// Pastes the clipboard text into the agent.
+    pub fn paste_from_clipboard(&mut self) {
         let text = arboard::Clipboard::new()
             .and_then(|mut clip| clip.get_text())
             .unwrap_or_default();
@@ -339,10 +280,11 @@ impl EmbeddedTerminal {
 
     /// Sends pasted text the way a terminal does. If the agent has bracketed paste on,
     /// the text is wrapped in markers so the agent treats it as one paste, not typed keys.
-    fn paste_text(&self, text: &str) {
+    pub fn paste_text(&mut self, text: &str) {
         if text.is_empty() {
             return;
         }
+        self.set_scroll(0);
         let text = text.replace("\r\n", "\n");
         let bracketed = self.with_screen(|s| s.bracketed_paste()).unwrap_or(false);
         let bytes = if bracketed {
@@ -376,197 +318,100 @@ impl EmbeddedTerminal {
         }
     }
 
-    fn handle_input(&mut self, ui: &egui::Ui) {
-        let (events, mods) = ui.input(|i| (i.events.clone(), i.modifiers));
-        // Ctrl/Cmd chords arrive as key events; plain text arrives as Text events.
-        let chord = (mods.ctrl || mods.command) && !mods.alt;
-        for event in events {
-            match event {
-                egui::Event::Text(text) if !chord => self.send(text.into_bytes()),
-                // Ctrl+V arrives as a Paste event with the clipboard text.
-                egui::Event::Paste(text) => self.paste_text(&text),
-                egui::Event::Key {
-                    key: egui::Key::Escape,
-                    pressed: true,
-                    ..
-                } => self.escape(),
-                egui::Event::Key {
-                    key,
-                    pressed: true,
-                    modifiers,
-                    ..
-                } => {
-                    if let Some(bytes) = key_bytes(key, modifiers) {
-                        self.send(bytes);
-                    }
+    /// Types plain text into the agent. Typing jumps back to the live bottom, as in a normal terminal.
+    pub fn type_text(&mut self, text: &str) {
+        self.set_scroll(0);
+        self.send(text.as_bytes().to_vec());
+    }
+
+    /// Sends a key the agent understands. Returns false for keys the terminal does not use,
+    /// such as paste (handled by the caller) and Ctrl+V.
+    pub fn key(&mut self, key: &Key, mods: Mods) -> bool {
+        let chord = (mods.ctrl || mods.cmd) && !mods.alt;
+        let bytes: &[u8] = match key {
+            Key::Escape => {
+                self.escape();
+                return true;
+            }
+            Key::Text(text) if chord => {
+                // Ctrl+letter arrives as text on some platforms; it means a control byte.
+                let Some(byte) = control_byte(text) else {
+                    return false;
+                };
+                self.set_scroll(0);
+                self.send(vec![byte]);
+                return true;
+            }
+            Key::Text(text) => {
+                self.type_text(text);
+                return true;
+            }
+            Key::Command(c) if chord => {
+                if *c == 'v' {
+                    return false;
                 }
-                _ => {}
+                let Some(byte) = control_byte(&c.to_string()) else {
+                    return false;
+                };
+                self.set_scroll(0);
+                self.send(vec![byte]);
+                return true;
             }
-        }
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn paint(
-        &self,
-        ui: &egui::Ui,
-        rect: egui::Rect,
-        font: &egui::FontId,
-        cell_w: f32,
-        cell_h: f32,
-        focused: bool,
-        selection: Option<Selection>,
-    ) {
-        let painter = ui.painter_at(rect);
-        painter.rect_filled(rect, 0.0, DEFAULT_BG);
-        self.with_screen(|screen| {
-            let (rows, cols) = screen.size();
-            for row in 0..rows {
-                // One galley per row keeps the number of draw calls low.
-                let mut job = egui::text::LayoutJob::default();
-                for col in 0..cols {
-                    let Some(cell) = screen.cell(row, col) else {
-                        continue;
-                    };
-                    if cell.is_wide_continuation() {
-                        continue;
-                    }
-                    let mut fg = to_color(cell.fgcolor(), DEFAULT_FG);
-                    let mut bg = to_color(cell.bgcolor(), DEFAULT_BG);
-                    if cell.inverse() {
-                        std::mem::swap(&mut fg, &mut bg);
-                    }
-                    let selected = selection.is_some_and(|sel| in_selection(row, col, sel));
-                    let background = if selected {
-                        SELECTION_BG
-                    } else if bg == DEFAULT_BG {
-                        Color32::TRANSPARENT
-                    } else {
-                        bg
-                    };
-                    let contents = cell.contents();
-                    let text = if contents.is_empty() {
-                        " ".to_string()
-                    } else {
-                        contents
-                    };
-                    job.append(
-                        &text,
-                        0.0,
-                        egui::TextFormat {
-                            font_id: font.clone(),
-                            color: fg,
-                            background,
-                            italics: cell.italic(),
-                            underline: if cell.underline() {
-                                egui::Stroke::new(1.0_f32, fg)
-                            } else {
-                                egui::Stroke::NONE
-                            },
-                            ..Default::default()
-                        },
-                    );
-                }
-                let galley = ui.fonts(|f| f.layout_job(job));
-                painter.galley(
-                    egui::pos2(rect.min.x, rect.min.y + row as f32 * cell_h),
-                    galley,
-                    DEFAULT_FG,
-                );
-            }
-
-            if focused && !screen.hide_cursor() && self.scroll == 0 {
-                let (crow, ccol) = screen.cursor_position();
-                let min = egui::pos2(
-                    rect.min.x + ccol as f32 * cell_w,
-                    rect.min.y + crow as f32 * cell_h,
-                );
-                painter.rect_filled(
-                    egui::Rect::from_min_size(min, egui::vec2(cell_w, cell_h)),
-                    0.0,
-                    Color32::from_rgba_unmultiplied(220, 220, 220, 120),
-                );
-            }
-        });
-
-        // Shows that the view is not at the live bottom.
-        if self.scroll > 0 {
-            painter.text(
-                egui::pos2(rect.max.x - 8.0, rect.min.y + 4.0),
-                egui::Align2::RIGHT_TOP,
-                format!("scrolled back {} lines · type to return", self.scroll),
-                egui::FontId::proportional(12.0),
-                Color32::from_rgb(240, 200, 90),
-            );
-        }
+            Key::Enter => b"\r",
+            Key::Backspace => b"\x7f",
+            Key::Tab if mods.shift => b"\x1b[Z",
+            Key::Tab => b"\t",
+            Key::Up => b"\x1b[A",
+            Key::Down => b"\x1b[B",
+            Key::Right => b"\x1b[C",
+            Key::Left => b"\x1b[D",
+            Key::Home => b"\x1b[H",
+            Key::End => b"\x1b[F",
+            Key::Delete => b"\x1b[3~",
+            Key::PageUp => b"\x1b[5~",
+            Key::PageDown => b"\x1b[6~",
+            _ => return false,
+        };
+        self.set_scroll(0);
+        self.send(bytes.to_vec());
+        true
     }
 }
 
-/// Whether a cell lies between the two ends of a selection, in reading order.
-fn in_selection(row: u16, col: u16, (start, end): Selection) -> bool {
-    (row, col) >= start && (row, col) <= end
-}
-
-fn set_clipboard(text: &str) {
-    if let Ok(mut clip) = arboard::Clipboard::new() {
-        let _ = clip.set_text(text.to_string());
-    }
-}
-
-/// Escape sequence for a non-text key, or the control byte for Ctrl+letter.
-fn key_bytes(key: egui::Key, mods: egui::Modifiers) -> Option<Vec<u8>> {
-    if mods.ctrl && !mods.alt {
-        // Ctrl+V arrives as Event::Paste, so it is not sent as a control byte.
-        if key == egui::Key::V {
-            return None;
-        }
-        let name = key.name().as_bytes();
-        if name.len() == 1 && name[0].is_ascii_uppercase() {
-            return Some(vec![name[0] - b'A' + 1]);
-        }
+/// The control byte for a single ASCII letter (Ctrl+C is 0x03). None for anything else.
+fn control_byte(text: &str) -> Option<u8> {
+    let mut chars = text.chars();
+    let c = chars.next()?;
+    if chars.next().is_some() || !c.is_ascii_alphabetic() {
         return None;
     }
-    let seq: &[u8] = match key {
-        egui::Key::Enter => b"\r",
-        egui::Key::Backspace => b"\x7f",
-        egui::Key::Tab => b"\t",
-        egui::Key::Escape => b"\x1b",
-        egui::Key::ArrowUp => b"\x1b[A",
-        egui::Key::ArrowDown => b"\x1b[B",
-        egui::Key::ArrowRight => b"\x1b[C",
-        egui::Key::ArrowLeft => b"\x1b[D",
-        egui::Key::Home => b"\x1b[H",
-        egui::Key::End => b"\x1b[F",
-        egui::Key::Delete => b"\x1b[3~",
-        egui::Key::PageUp => b"\x1b[5~",
-        egui::Key::PageDown => b"\x1b[6~",
-        _ => return None,
-    };
-    Some(seq.to_vec())
+    Some(c.to_ascii_uppercase() as u8 - b'A' + 1)
 }
 
-fn to_color(color: vt100::Color, default: Color32) -> Color32 {
+/// A terminal colour as a Rune colour. Unset colours take the given default.
+pub fn to_color(color: vt100::Color, default: Color) -> Color {
     match color {
         vt100::Color::Default => default,
-        vt100::Color::Rgb(r, g, b) => Color32::from_rgb(r, g, b),
+        vt100::Color::Rgb(r, g, b) => Color::srgb_u8(r, g, b),
         vt100::Color::Idx(i) => indexed(i),
     }
 }
 
 /// xterm 256-color palette: 16 ANSI colors, a 6x6x6 cube, then a gray ramp.
-fn indexed(i: u8) -> Color32 {
+fn indexed(i: u8) -> Color {
     match i {
         0..=15 => {
             let (r, g, b) = ANSI[i as usize];
-            Color32::from_rgb(r, g, b)
+            Color::srgb_u8(r, g, b)
         }
         16..=231 => {
             let n = i - 16;
             let level = |v: u8| if v == 0 { 0 } else { 55 + v * 40 };
-            Color32::from_rgb(level(n / 36), level((n / 6) % 6), level(n % 6))
+            Color::srgb_u8(level(n / 36), level((n / 6) % 6), level(n % 6))
         }
         232..=255 => {
             let g = 8 + (i - 232) * 10;
-            Color32::from_rgb(g, g, g)
+            Color::srgb_u8(g, g, g)
         }
     }
 }

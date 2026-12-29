@@ -40,8 +40,8 @@ impl AgentApp {
     }
 
     pub(crate) fn add_project(&mut self) {
-        let name = self.new_project_name.trim().to_string();
-        let path = self.new_project_path.trim().to_string();
+        let name = self.new_project_name.text.trim().to_string();
+        let path = self.new_project_path.text.trim().to_string();
         if let Some(problem) = self.project_problem(&name, &path) {
             self.project_error = Some(problem);
             return;
@@ -60,7 +60,7 @@ impl AgentApp {
     /// Fills the folder field from the system folder dialog. Cancelling leaves it unchanged.
     pub(crate) fn browse_project_folder(&mut self) {
         if let Some(path) = crate::folder_dialog::pick_folder() {
-            self.new_project_path = path.display().to_string();
+            self.new_project_path.replace_text(path.display().to_string());
             self.project_error = None;
         }
     }

@@ -1,89 +1,107 @@
-//! The Projects window: the add-project form and the list of saved projects.
+//! The projects dialog: the add-project form and the list of saved projects.
 
 use crate::app::{Action, AgentApp};
-use crate::ui::theme;
-use eframe::egui;
+use crate::ui::press;
+use crate::ui::theme::{self, Palette, BODY, BODY_STRONG, LABEL, RADIUS_XL, TITLE};
+use rune::{col, el, row, text, text_input, El, ScrollSpec};
 
-pub fn show(ctx: &egui::Context, app: &mut AgentApp, actions: &mut Vec<Action>) {
-    if !app.show_projects {
-        return;
+/// The dialog's panel. The window wraps it in a dialog overlay.
+pub fn panel(s: &AgentApp, p: &Palette) -> El {
+    let mut body = col()
+        .grow(1.0)
+        .min_h(0.0)
+        .w_full()
+        .gap(12.0)
+        .scroll(ScrollSpec::default())
+        .child(add_form(s, p));
+    if let Some(err) = s.project_error.as_deref() {
+        body = body.child(text(err).font(LABEL).color(p.danger).wrap());
     }
-    let mut open = true;
-    egui::Window::new("Projects")
-        .open(&mut open)
-        .default_width(520.0)
-        .show(ctx, |ui| window_body(ui, app, actions));
-    app.show_projects = open;
+    body = body.child(project_list(s, p));
+    col()
+        .w(520.0)
+        .h(560.0)
+        .radius(RADIUS_XL)
+        .fill(p.overlay)
+        .border(1.0, p.border)
+        .padding(20.0)
+        .gap(12.0)
+        .child(
+            row()
+                .w_full()
+                .gap(8.0)
+                .center_y()
+                .child(text("Projects").font(TITLE).color(p.text).grow(1.0))
+                .child(theme::icon_button(p, theme::icon::CLOSE).on_press(press(Action::CloseProjects))),
+        )
+        .child(body)
 }
 
-fn window_body(ui: &mut egui::Ui, app: &mut AgentApp, actions: &mut Vec<Action>) {
-    add_form(ui, app, actions);
-    if let Some(err) = app.project_error.as_deref() {
-        ui.colored_label(theme::DANGER, err);
+fn add_form(s: &AgentApp, p: &Palette) -> El {
+    let name = text_input(&s.new_project_name, BODY)
+        .key("project-name")
+        .label("Project name")
+        .single_line()
+        .grow(1.0)
+        .color(p.text)
+        .placeholder("My app", p.text_tertiary)
+        .on_edit(|s: &mut AgentApp| &mut s.new_project_name);
+    let path = text_input(&s.new_project_path, BODY)
+        .key("project-path")
+        .label("Project folder")
+        .single_line()
+        .grow(1.0)
+        .color(p.text)
+        .placeholder("e.g. C:/code/my-app", p.text_tertiary)
+        .on_edit(|s: &mut AgentApp| &mut s.new_project_path);
+    theme::card(p)
+        .child(text("Add a project").font(BODY_STRONG).color(p.text))
+        .child(theme::detail(p, "Name"))
+        .child(theme::input_line(p, name).w_full())
+        .child(theme::detail(p, "Folder"))
+        .child(
+            row()
+                .w_full()
+                .gap(6.0)
+                .center_y()
+                .child(theme::input_line(p, path).grow(1.0))
+                .child(theme::ghost(p, "Browse...").on_press(press(Action::BrowseProjectFolder))),
+        )
+        .child(theme::primary(p, "Add project").on_press(press(Action::AddProject)))
+}
+
+fn project_list(s: &AgentApp, p: &Palette) -> El {
+    let rows: Vec<El> = if s.projects.is_empty() {
+        vec![theme::detail(p, "No projects yet.")]
+    } else {
+        s.projects
+            .iter()
+            .enumerate()
+            .map(|(i, project)| project_row(s, p, i, project))
+            .collect()
+    };
+    col()
+        .w_full()
+        .gap(8.0)
+        .child(theme::caption(p, &format!("Saved projects ({})", s.projects.len())))
+        .children(rows)
+}
+
+fn project_row(s: &AgentApp, p: &Palette, index: usize, project: &crate::db::Project) -> El {
+    let is_open = s.active_project.as_ref().is_some_and(|a| a.id == project.id);
+    let mut head = row().w_full().gap(8.0).center_y().child(
+        el().grow(1.0).min_w(0.0).child(text(project.name.as_str()).font(BODY_STRONG).color(p.text).truncate()),
+    );
+    if is_open {
+        head = head.child(text("open").font(LABEL).color(p.success));
     }
-    ui.add_space(8.0);
-    project_list(ui, app, actions);
-}
-
-fn add_form(ui: &mut egui::Ui, app: &mut AgentApp, actions: &mut Vec<Action>) {
-    theme::card(ui, |ui| {
-        ui.strong("Add a project");
-        egui::Grid::new("add_project")
-            .num_columns(2)
-            .spacing([10.0, 6.0])
-            .show(ui, |ui| {
-                ui.label("Name");
-                ui.add(egui::TextEdit::singleline(&mut app.new_project_name).desired_width(300.0));
-                ui.end_row();
-                ui.label("Folder");
-                ui.horizontal(|ui| {
-                    ui.add(
-                        egui::TextEdit::singleline(&mut app.new_project_path)
-                            .hint_text("e.g. C:/code/my-app")
-                            .desired_width(260.0),
-                    );
-                    if ui.button(format!("{} Browse...", theme::icon::BROWSE)).clicked() {
-                        actions.push(Action::BrowseProjectFolder);
-                    }
-                });
-                ui.end_row();
-            });
-        if ui.add(theme::primary_button(format!("{} Add project", theme::icon::PLUS))).clicked() {
-            actions.push(Action::AddProject);
-        }
-    });
-}
-
-fn project_list(ui: &mut egui::Ui, app: &AgentApp, actions: &mut Vec<Action>) {
-    ui.strong(format!("Saved projects ({})", app.projects.len()));
-    ui.add_space(4.0);
-    egui::ScrollArea::vertical()
-        .max_height(340.0)
-        .show(ui, |ui| {
-            if app.projects.is_empty() {
-                ui.weak("No projects yet.");
-            }
-            for (i, p) in app.projects.iter().enumerate() {
-                let is_open = app.active_project.as_ref().is_some_and(|a| a.id == p.id);
-                theme::card(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        ui.add(egui::Label::new(egui::RichText::new(p.name.as_str()).strong()).truncate());
-                        if is_open {
-                            ui.colored_label(theme::SUCCESS, "open");
-                        }
-                    });
-                    ui.add(egui::Label::new(theme::detail(p.path.as_str())).truncate());
-                    ui.horizontal(|ui| {
-                        if ui.button(format!("{} Open", theme::icon::OPEN)).clicked() {
-                            actions.push(Action::OpenProject(i));
-                        }
-                        let remove = egui::Button::new(egui::RichText::new(format!("{} Remove", theme::icon::DELETE)).color(theme::DANGER));
-                        if ui.add(remove).clicked() {
-                            actions.push(Action::RemoveProject(i));
-                        }
-                    });
-                });
-                ui.add_space(4.0);
-            }
-        });
+    theme::card(p)
+        .child(head)
+        .child(theme::detail(p, project.path.as_str()).truncate())
+        .child(
+            row()
+                .gap(6.0)
+                .child(theme::ghost(p, "Open").on_press(press(Action::OpenProject(index))))
+                .child(theme::danger_text(p, "Remove").on_press(press(Action::RemoveProject(index)))),
+        )
 }

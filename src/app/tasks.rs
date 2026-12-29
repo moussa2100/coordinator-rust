@@ -1,26 +1,72 @@
-//! Tasks of the open project: the board, the task detail editor, the sidebar filter, and task writes.
+//! Tasks of the open project: the board, the task editor, the sidebar filter, and task writes.
 
 use super::AgentApp;
 use crate::db::{Status, Task, TaskSession, TaskText};
 use crate::sessions::Agent;
+use crate::ui::tag_field;
+use rune::TextEdit;
 
-/// A task with the sessions linked to it, cached so the windows do not query the database every frame.
+/// A task with the sessions linked to it, cached so the views do not query the database every frame.
 pub struct TaskRow {
     pub task: Task,
     pub sessions: Vec<TaskSession>,
 }
 
-/// The task editor's text. Written to the database only when the user presses Save.
-#[derive(Clone, Debug)]
+/// The task editor's fields. Written to the database only when the user presses Save.
 pub struct TaskDraft {
     /// None for a task that is not saved yet. Saving creates it in `status`.
     pub task_id: Option<i64>,
     pub status: Status,
-    pub text: TaskText,
+    pub title: TextEdit,
+    pub jira_ticket: TextEdit,
     /// Tags as typed, separated by commas.
-    pub tags: String,
+    pub tags: TextEdit,
+    pub description: TextEdit,
+    pub brief: TextEdit,
+    pub prompt: TextEdit,
+    pub notes: TextEdit,
     /// Extra folders the task's sessions can read. Saved with the rest of the task.
     pub repos: Vec<String>,
+}
+
+impl TaskDraft {
+    /// An empty editor for a task that is not saved yet.
+    fn new_task(status: Status) -> Self {
+        Self::from_parts(None, status, TaskText::default(), "", Vec::new())
+    }
+
+    fn from_parts(
+        task_id: Option<i64>,
+        status: Status,
+        text: TaskText,
+        tags: &str,
+        repos: Vec<String>,
+    ) -> Self {
+        Self {
+            task_id,
+            status,
+            title: TextEdit::new(text.title),
+            jira_ticket: TextEdit::new(text.jira_ticket),
+            tags: TextEdit::new(tags),
+            description: TextEdit::new(text.description),
+            brief: TextEdit::new(text.brief),
+            prompt: TextEdit::new(text.prompt),
+            notes: TextEdit::new(text.notes),
+            repos,
+        }
+    }
+
+    /// The text fields as the database stores them. The title is not trimmed here.
+    fn text(&self) -> TaskText {
+        TaskText {
+            title: self.title.text.clone(),
+            description: self.description.text.clone(),
+            prompt: self.prompt.text.clone(),
+            jira_ticket: self.jira_ticket.text.clone(),
+            notes: self.notes.text.clone(),
+            brief: self.brief.text.clone(),
+        }
+    }
 }
 
 impl AgentApp {
@@ -57,77 +103,69 @@ impl AgentApp {
         self.task_rows.iter().find(|r| r.task.id == id)
     }
 
-    pub(crate) fn show_tasks_window(&mut self) {
-        self.show_tasks = true;
-        self.task_error = None;
-        self.reload_tasks();
-    }
-
     /// Opens the editor for a new task in the column `status`. Nothing is written until Create.
     pub(crate) fn open_new_task(&mut self, status: Status) {
         if self.active_project.is_none() {
             self.task_error = Some("Open a project before adding tasks.".to_string());
             return;
         }
-        self.task_detail = Some(TaskDraft {
-            task_id: None,
-            status,
-            text: TaskText::default(),
-            tags: String::new(),
-            repos: Vec::new(),
-        });
+        self.task_detail = Some(TaskDraft::new_task(status));
         self.task_error = None;
     }
 
-    /// Opens the detail editor for a task, filled from its saved values.
+    /// Opens the editor for a task, filled from its saved values.
     pub(crate) fn open_task_detail(&mut self, task_id: i64) {
         let Some(row) = self.task_rows.iter().find(|r| r.task.id == task_id) else {
             return;
         };
         let t = &row.task;
-        self.task_detail = Some(TaskDraft {
-            task_id: Some(task_id),
-            status: t.status,
-            text: TaskText {
-                title: t.title.clone(),
-                description: t.description.clone(),
-                prompt: t.prompt.clone(),
-                jira_ticket: t.jira_ticket.clone(),
-                notes: t.notes.clone(),
-                brief: t.brief.clone(),
-            },
-            tags: t.tags.join(", "),
-            repos: t.repos.clone(),
-        });
+        let text = TaskText {
+            title: t.title.clone(),
+            description: t.description.clone(),
+            prompt: t.prompt.clone(),
+            jira_ticket: t.jira_ticket.clone(),
+            notes: t.notes.clone(),
+            brief: t.brief.clone(),
+        };
+        self.task_detail = Some(TaskDraft::from_parts(
+            Some(task_id),
+            t.status,
+            text,
+            &t.tags.join(", "),
+            t.repos.clone(),
+        ));
         self.task_error = None;
     }
 
     /// Writes the open task's fields, tags and folders, creating the task if it is new. A blank title is refused and nothing is written.
     pub(crate) fn save_task_detail(&mut self) {
-        let Some(draft) = self.task_detail.clone() else {
+        let Some(draft) = self.task_detail.as_ref() else {
             return;
         };
-        let mut text = draft.text;
+        let mut text = draft.text();
         text.title = text.title.trim().to_string();
         if text.title.is_empty() {
             self.task_error = Some("A task needs a title.".to_string());
             return;
         }
-        let tags: Vec<String> = draft.tags.split(',').map(str::to_string).collect();
+        let tags: Vec<String> = draft.tags.text.split(',').map(str::to_string).collect();
+        let task_id = draft.task_id;
+        let status = draft.status;
+        let repos = draft.repos.clone();
         let project_id = self.active_project.as_ref().map(|p| p.id);
-        let result = match (draft.task_id, project_id) {
+        let result = match (task_id, project_id) {
             (Some(id), _) => self
                 .db
                 .update_task_text(id, &text)
                 .and_then(|()| self.db.set_task_tags(id, &tags))
-                .and_then(|()| self.db.set_task_repos(id, &draft.repos)),
+                .and_then(|()| self.db.set_task_repos(id, &repos)),
             (None, Some(project_id)) => self
                 .db
-                .add_task(project_id, &text.title, draft.status)
+                .add_task(project_id, &text.title, status)
                 .and_then(|id| {
                     self.db.update_task_text(id, &text)?;
                     self.db.set_task_tags(id, &tags)?;
-                    self.db.set_task_repos(id, &draft.repos)
+                    self.db.set_task_repos(id, &repos)
                 }),
             (None, None) => {
                 self.task_error = Some("Open a project before adding tasks.".to_string());
@@ -135,7 +173,7 @@ impl AgentApp {
             }
         };
         if result.is_ok() {
-            match draft.task_id {
+            match task_id {
                 Some(id) => self.status = format!("Saved task #{id}"),
                 None => {
                     self.status = "Created task".to_string();
@@ -144,6 +182,29 @@ impl AgentApp {
             }
         }
         self.finish_task_write(result, "save task");
+    }
+
+    /// Replaces the partly typed tag with `name` and starts the next tag.
+    pub(crate) fn pick_tag(&mut self, name: &str) {
+        let Some(draft) = self.task_detail.as_mut() else {
+            return;
+        };
+        let next = tag_field::complete(&draft.tags.text, name);
+        draft.tags.replace_text(next);
+    }
+
+    /// Enter in the tag field: completes the tag with the first matching known tag, if there is one.
+    pub(crate) fn submit_tag(&mut self) {
+        let Some(draft) = self.task_detail.as_ref() else {
+            return;
+        };
+        let text = draft.tags.text.clone();
+        let start = text.rfind(',').map_or(0, |i| i + 1);
+        let typed = text[start..].trim().to_string();
+        let found = tag_field::suggestions(&self.known_tags, &text[..start], &typed);
+        if let Some(first) = found.first() {
+            self.pick_tag(first);
+        }
     }
 
     /// Links the sidebar session at `index` to a task. The same session can be linked to other tasks too.
@@ -170,7 +231,6 @@ impl AgentApp {
 
     /// Deletes the task and its links. The sessions themselves are not deleted.
     pub(crate) fn delete_task(&mut self, task_id: i64) {
-        self.attach_pick.remove(&task_id);
         if self.task_detail.as_ref().is_some_and(|d| d.task_id == Some(task_id)) {
             self.task_detail = None;
         }
@@ -207,7 +267,7 @@ impl AgentApp {
         }
     }
 
-    /// Shows a failed task write in the Tasks window, then reloads the tasks either way.
+    /// Shows a failed task write on the board or in the editor, then reloads the tasks either way.
     fn finish_task_write(&mut self, result: rusqlite::Result<()>, what: &str) {
         if let Err(e) = result {
             self.task_error = Some(format!("Could not {what}: {e}"));

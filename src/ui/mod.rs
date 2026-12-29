@@ -1,5 +1,6 @@
-//! Drawing code. Each module draws one part of the window and queues `Action`s; it does not change state.
+//! Drawing code. Each module builds one part of the window from the app state; presses call `AgentApp::apply`.
 
+pub mod board;
 pub mod central;
 pub mod project_window;
 pub mod search;
@@ -7,6 +8,106 @@ pub mod sidebar;
 pub mod status;
 pub mod tag_field;
 pub mod task_detail;
-pub mod task_window;
+pub mod terminal_view;
 pub mod theme;
 pub mod toolbar;
+
+use crate::app::{Action, AgentApp};
+use rune::{col, el, row, text, Cx, El, Tx};
+use theme::{Palette, GUTTER, LABEL, RADIUS_LG, STATUSBAR_H};
+
+/// Builds the whole window from the app state.
+pub fn view(s: &AgentApp, _cx: &mut Cx<AgentApp>) -> El {
+    let p = theme::dark();
+    let mut root = col()
+        .key("root")
+        .w_full()
+        .h_full()
+        .fill(p.canvas)
+        .padding(GUTTER)
+        .gap(GUTTER)
+        .on_paste(|s: &mut AgentApp, text: &str, _tx: &mut Tx| s.paste_into_terminal(text))
+        .child(
+            row()
+                .w_full()
+                .grow(1.0)
+                .min_h(0.0)
+                .gap(GUTTER)
+                .child(sidebar::view(s, &p))
+                .child(sheet(s, &p)),
+        )
+        .child(statusbar(s, &p));
+    if s.show_projects {
+        root = root.child(overlay(&p, project_window::panel(s, &p), |s: &mut AgentApp| {
+            s.apply(Action::CloseProjects)
+        }));
+    }
+    if s.task_detail.is_some() {
+        root = root.child(overlay(&p, task_detail::panel(s, &p), |s: &mut AgentApp| {
+            s.apply(Action::CloseTaskDetail)
+        }));
+    }
+    root
+}
+
+/// The main area: the toolbar over either the board or the open session.
+fn sheet(s: &AgentApp, p: &Palette) -> El {
+    let body = if s.show_board {
+        board::view(s, p)
+    } else {
+        central::view(s, p)
+    };
+    col()
+        .grow(1.0)
+        .min_w(0.0)
+        .min_h(0.0)
+        .radius(RADIUS_LG)
+        .fill(p.base)
+        .border(1.0, p.border_subtle)
+        .clip_rounded(RADIUS_LG)
+        .child(toolbar::view(s, p))
+        .child(body)
+}
+
+/// The line at the bottom: the status message, then how many runs are working, waiting or done.
+fn statusbar(s: &AgentApp, p: &Palette) -> El {
+    let (working, waiting, done) = status::counts(s);
+    row()
+        .w_full()
+        .h(STATUSBAR_H)
+        .px(12.0)
+        .gap(14.0)
+        .center_y()
+        .child(
+            el().grow(1.0).min_w(0.0).child(
+                text(s.status.as_str())
+                    .font(LABEL)
+                    .color(p.text_secondary)
+                    .truncate(),
+            ),
+        )
+        .child(status::count_chip(p, p.accent, working, "working"))
+        .child(status::count_chip(p, p.warning, waiting, "waiting"))
+        .child(status::count_chip(p, p.success, done, "done"))
+        .child(text(format!("{} open", s.tabs.len())).font(LABEL).color(p.text_tertiary))
+}
+
+/// A press handler that runs `action` on the app.
+pub fn press(action: Action) -> impl Fn(&mut AgentApp, &mut Tx) + 'static {
+    move |s: &mut AgentApp, _tx: &mut Tx| s.apply(action.clone())
+}
+
+/// A dialog over the window: a dimmed scrim that closes it on an outside click, with the panel centred on top.
+pub fn overlay(p: &Palette, panel: El, dismiss: fn(&mut AgentApp)) -> El {
+    el()
+        .key("overlay")
+        .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+        .center()
+        .child(
+            el()
+                .key("scrim")
+                .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+                .fill(p.scrim),
+        )
+        .child(panel.modal(true, dismiss))
+}

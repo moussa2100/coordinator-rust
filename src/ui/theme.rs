@@ -1,57 +1,21 @@
-//! Colors, spacing, type and shared widget helpers. A dark slate theme: `apply` runs once at
-//! startup and sets the egui style that every panel uses.
+//! Fleet's look: Prism's "Obsidian" dark theme (app/src/design/tokens.css, dark theme, prism accent),
+//! written as Rune colours, type styles, radii and small shared pieces.
 
-use eframe::egui::{self, Color32, CornerRadius, FontId, Margin, Stroke, TextStyle};
+use rune::{col, el, text, Color, El, Family, TextStyle};
 
-/// Background behind the panels and the central area.
-pub const BG_WINDOW: Color32 = Color32::from_rgb(24, 27, 34);
-/// Side and toolbar panels.
-pub const BG_PANEL: Color32 = Color32::from_rgb(17, 19, 24);
-/// Terminal background. Close to the panel tone so the agent view sits in the layout.
-pub const BG_TERMINAL: Color32 = Color32::from_rgb(16, 18, 23);
-/// Cards, tabs and buttons at rest.
-pub const BG_CARD: Color32 = Color32::from_rgb(31, 35, 44);
-/// Hovered controls.
-pub const BG_HOVER: Color32 = Color32::from_rgb(41, 46, 58);
-/// Pressed or active tabs and controls.
-pub const BG_ACTIVE: Color32 = Color32::from_rgb(52, 60, 78);
-/// Hairline borders.
-pub const BORDER: Color32 = Color32::from_rgb(45, 51, 63);
-pub const TEXT: Color32 = Color32::from_rgb(226, 229, 235);
-pub const TEXT_WEAK: Color32 = Color32::from_rgb(134, 143, 160);
-pub const ACCENT: Color32 = Color32::from_rgb(88, 139, 240);
-pub const SUCCESS: Color32 = Color32::from_rgb(70, 184, 105);
-pub const DANGER: Color32 = Color32::from_rgb(241, 92, 92);
-/// Waiting for the user: a warning amber.
-pub const WARNING: Color32 = Color32::from_rgb(222, 165, 60);
+/// Phosphor icon font, built into the exe. Each icon is one private-use glyph.
+pub const ICON_FONT: &[u8] = include_bytes!("../../assets/Phosphor.ttf");
+/// The name the icon font is registered under, used by `icon`.
+pub const ICON_FAMILY: &str = "Phosphor";
 
-/// Width of borders and outlines, in points.
-const HAIRLINE: f32 = 1.0;
-
-/// Corner radius for buttons, fields and tabs.
-const RADIUS: u8 = 6;
-
-/// Phosphor icon glyphs (MIT, see assets/Phosphor-LICENSE.txt). Each is one private-use character.
+/// Phosphor icon glyphs in use.
 pub mod icon {
-    pub const PROJECTS: &str = "\u{E25A}";
-    pub const TASKS: &str = "\u{EB54}";
     pub const REFRESH: &str = "\u{E094}";
     pub const PLUS: &str = "\u{E3D4}";
     pub const CLOSE: &str = "\u{E4F6}";
-    pub const RENAME: &str = "\u{E3B4}";
-    pub const OPEN: &str = "\u{E5DE}";
+    pub const CLEAR: &str = "\u{E26C}";
     pub const MOVE_LEFT: &str = "\u{E138}";
     pub const MOVE_RIGHT: &str = "\u{E13A}";
-    pub const DELETE: &str = "\u{E4A6}";
-    pub const SAVE: &str = "\u{E248}";
-    pub const COPY: &str = "\u{E1CA}";
-    pub const ATTACH: &str = "\u{E39A}";
-    pub const UNLINK: &str = "\u{E2E4}";
-    pub const NEW_SESSION: &str = "\u{EAE8}";
-    pub const RESTART: &str = "\u{E038}";
-    pub const DETAILS: &str = "\u{E34C}";
-    pub const BROWSE: &str = "\u{E256}";
-    pub const CLEAR: &str = "\u{E26C}";
     pub const PLANNED: &str = "\u{E602}";
     pub const TODO: &str = "\u{E18A}";
     pub const IN_PROGRESS: &str = "\u{E2B8}";
@@ -59,121 +23,181 @@ pub mod icon {
     pub const DONE: &str = "\u{E184}";
 }
 
-/// Phosphor Regular, built into the exe so the icons show on any machine.
-const PHOSPHOR_FONT: &[u8] = include_bytes!("../../assets/Phosphor.ttf");
+/// Corner radii, in points.
+pub const RADIUS_SM: f32 = 6.0;
+pub const RADIUS_MD: f32 = 8.0;
+pub const RADIUS_LG: f32 = 12.0;
+pub const RADIUS_XL: f32 = 16.0;
 
-/// Sets the egui style and icon font for the whole app. Call once, when the window is created.
-pub fn apply(ctx: &egui::Context) {
-    // Icons are private-use characters the default text font lacks, so they fall back to Phosphor.
-    let mut fonts = egui::FontDefinitions::default();
-    fonts
-        .font_data
-        .insert("phosphor".into(), egui::FontData::from_static(PHOSPHOR_FONT).into());
-    if let Some(families) = fonts.families.get_mut(&egui::FontFamily::Proportional) {
-        families.push("phosphor".into());
+/// Layout metrics, in points.
+pub const SIDEBAR_W: f32 = 236.0;
+pub const GUTTER: f32 = 8.0;
+pub const TOOLBAR_H: f32 = 52.0;
+pub const STATUSBAR_H: f32 = 30.0;
+pub const CONTROL_H: f32 = 30.0;
+pub const NAV_H: f32 = 32.0;
+
+/// Type scale. Prism's UI is dense: 13 px is the default text size.
+pub const LABEL: TextStyle = TextStyle::new(12.0, 500.0);
+pub const BODY: TextStyle = TextStyle::new(13.0, 400.0);
+pub const BODY_STRONG: TextStyle = TextStyle::new(13.0, 600.0);
+pub const CAPTION: TextStyle = TextStyle { tracking: 0.66, ..TextStyle::new(11.0, 600.0) };
+pub const TITLE: TextStyle = TextStyle::new(20.0, 600.0);
+pub const MONO: TextStyle = TextStyle { family: Family::SystemMono, ..TextStyle::new(13.0, 400.0) };
+
+/// The palette. Rune colours cannot be `const`, so the view builds one with `dark()`.
+pub struct Palette {
+    /// The window background behind the floating panels.
+    pub canvas: Color,
+    /// The floating sidebar.
+    pub sidebar: Color,
+    /// The content sheet that holds the board, terminal and session header.
+    pub base: Color,
+    /// Cards and raised panels.
+    pub raised: Color,
+    /// Menus and dialogs.
+    pub overlay: Color,
+    /// Columns and wells inside the content sheet.
+    pub sunken: Color,
+    pub text: Color,
+    pub text_secondary: Color,
+    pub text_tertiary: Color,
+    pub border: Color,
+    pub border_subtle: Color,
+    pub control: Color,
+    pub control_hover: Color,
+    pub input: Color,
+    pub scrim: Color,
+    /// Accent for text and icons on the dark surfaces.
+    pub accent: Color,
+    /// Accent for filled buttons.
+    pub accent_solid: Color,
+    pub accent_soft: Color,
+    pub success: Color,
+    pub warning: Color,
+    pub danger: Color,
+}
+
+/// Prism's dark "Obsidian" palette with the default violet accent.
+pub fn dark() -> Palette {
+    let accent = Color::srgb(0x8e8cff);
+    Palette {
+        canvas: Color::srgb(0x07080b),
+        sidebar: Color::srgb(0x0f1015),
+        base: Color::srgb(0x0d0e13),
+        raised: Color::srgb(0x14151c),
+        overlay: Color::srgb(0x1a1b23),
+        sunken: Color::srgb(0x090a0e),
+        text: Color::srgb(0xeceef4),
+        text_secondary: Color::srgb(0xa3a7b5),
+        text_tertiary: Color::srgb(0x888da1),
+        border: Color::WHITE.alpha(0.10),
+        border_subtle: Color::WHITE.alpha(0.06),
+        control: Color::WHITE.alpha(0.06),
+        control_hover: Color::WHITE.alpha(0.09),
+        input: Color::BLACK.alpha(0.28),
+        scrim: Color::srgb(0x030408).alpha(0.55),
+        accent,
+        accent_solid: Color::srgb(0x6461f2),
+        accent_soft: accent.alpha(0.14),
+        success: Color::srgb(0x3dd68c),
+        warning: Color::srgb(0xf5b544),
+        danger: Color::srgb(0xff6b6b),
     }
-    ctx.set_fonts(fonts);
-
-    let mut visuals = egui::Visuals::dark();
-    visuals.override_text_color = Some(TEXT);
-    visuals.panel_fill = BG_PANEL;
-    visuals.window_fill = BG_WINDOW;
-    visuals.window_stroke = Stroke::new(HAIRLINE, BORDER);
-    visuals.window_corner_radius = CornerRadius::same(10);
-    visuals.menu_corner_radius = CornerRadius::same(8);
-    visuals.extreme_bg_color = Color32::from_rgb(12, 14, 18);
-    visuals.hyperlink_color = ACCENT;
-    visuals.error_fg_color = DANGER;
-    visuals.warn_fg_color = WARNING;
-    visuals.selection.bg_fill = Color32::from_rgb(45, 75, 130);
-    visuals.selection.stroke = Stroke::new(HAIRLINE, ACCENT);
-
-    let quiet = &mut visuals.widgets.noninteractive;
-    quiet.bg_fill = BG_PANEL;
-    quiet.weak_bg_fill = BG_PANEL;
-    quiet.bg_stroke = Stroke::new(HAIRLINE, BORDER);
-    quiet.fg_stroke = Stroke::new(HAIRLINE, TEXT);
-    quiet.corner_radius = CornerRadius::same(RADIUS);
-    style_widget(&mut visuals.widgets.inactive, BG_CARD, BORDER);
-    style_widget(&mut visuals.widgets.hovered, BG_HOVER, ACCENT);
-    style_widget(&mut visuals.widgets.active, BG_ACTIVE, ACCENT);
-    style_widget(&mut visuals.widgets.open, BG_CARD, BORDER);
-
-    ctx.style_mut(|style| {
-        style.visuals = visuals;
-        style.spacing.item_spacing = egui::vec2(8.0, 6.0);
-        style.spacing.button_padding = egui::vec2(10.0, 5.0);
-        style.spacing.interact_size.y = 26.0;
-        style.spacing.window_margin = Margin::same(12);
-        style.spacing.menu_margin = Margin::same(8);
-        style.text_styles = [
-            (TextStyle::Heading, FontId::proportional(20.0)),
-            (TextStyle::Body, FontId::proportional(14.0)),
-            (TextStyle::Button, FontId::proportional(14.0)),
-            (TextStyle::Small, FontId::proportional(12.0)),
-            (TextStyle::Monospace, FontId::monospace(13.0)),
-        ]
-        .into();
-    });
 }
 
-/// Fill, outline and text for one interactive state.
-fn style_widget(w: &mut egui::style::WidgetVisuals, fill: Color32, outline: Color32) {
-    w.bg_fill = fill;
-    w.weak_bg_fill = fill;
-    w.bg_stroke = Stroke::new(HAIRLINE, outline);
-    w.fg_stroke = Stroke::new(HAIRLINE, TEXT);
-    w.corner_radius = CornerRadius::same(RADIUS);
-}
+/// Chip colours for tags, from Prism's spectrum. A tag's colour comes from its name, so it is stable.
+const TAG_SPECTRUM: [u32; 8] = [0x8b7bff, 0x6a8cff, 0x46a8ff, 0x2fcbe6, 0x2ed3a9, 0x7ad66a, 0xf2c14e, 0xff7f8f];
 
-/// The main action of a panel: accent fill, white text.
-pub fn primary_button(label: impl Into<String>) -> egui::Button<'static> {
-    egui::Button::new(egui::RichText::new(label).color(Color32::WHITE)).fill(ACCENT)
-}
-
-/// A bordered box around one item: a task, a session, a project.
-pub fn card<R>(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
-    egui::Frame::new()
-        .fill(BG_CARD)
-        .stroke(Stroke::new(HAIRLINE, BORDER))
-        .corner_radius(CornerRadius::same(8))
-        .inner_margin(Margin::same(10))
-        .show(ui, add)
-        .inner
-}
-
-/// Chip colors for tags. A tag's color comes from its name, so it stays the same between runs.
-const TAG_COLORS: [Color32; 6] = [
-    Color32::from_rgb(88, 139, 240),
-    Color32::from_rgb(70, 184, 105),
-    Color32::from_rgb(222, 165, 60),
-    Color32::from_rgb(170, 120, 230),
-    Color32::from_rgb(230, 110, 160),
-    Color32::from_rgb(60, 185, 190),
-];
-
-/// The chip color for a tag name. Case is ignored, so "Backend" and "backend" match.
-pub fn tag_color(name: &str) -> Color32 {
+/// The colour for a tag name. Case is ignored, so "Backend" and "backend" match.
+pub fn tag_color(name: &str) -> Color {
     let hash = name
         .to_lowercase()
         .bytes()
         .fold(0u32, |h, b| h.wrapping_mul(31).wrapping_add(u32::from(b)));
-    TAG_COLORS[hash as usize % TAG_COLORS.len()]
+    Color::srgb(TAG_SPECTRUM[hash as usize % TAG_SPECTRUM.len()])
 }
 
-/// A small colored label for one tag.
-pub fn tag_chip(ui: &mut egui::Ui, tag: &str) {
-    let color = tag_color(tag);
-    egui::Frame::new()
-        .fill(color.gamma_multiply(0.22))
-        .corner_radius(CornerRadius::same(4))
-        .inner_margin(Margin::symmetric(6, 1))
-        .show(ui, |ui| {
-            ui.label(egui::RichText::new(tag).small().color(color));
-        });
+/// A Phosphor icon, sized in points.
+pub fn icon(glyph: &str, size: f32, color: Color) -> El {
+    let style = TextStyle {
+        family: Family::Named(ICON_FAMILY),
+        ..TextStyle::new(size, 400.0)
+    };
+    text(glyph).font(style).color(color)
 }
 
-/// Secondary text such as folders, ages and counts.
-pub fn detail(text: impl Into<String>) -> egui::RichText {
-    egui::RichText::new(text).small().color(TEXT_WEAK)
+/// A solid accent button with a label, for the main action of a view. Add `on_press` at the call site.
+pub fn primary(p: &Palette, label: impl Into<String>) -> El {
+    let label: String = label.into();
+    el().role("button").focusable(true).h(CONTROL_H).px(12.0).radius(RADIUS_MD).center_y()
+        .fill(p.accent_solid)
+        .hover_fill(p.accent_solid.alpha(0.85))
+        .child(text(label).font(BODY_STRONG).color(Color::WHITE))
+}
+
+/// A quiet button: a control-tinted fill with a hairline border.
+pub fn ghost(p: &Palette, label: impl Into<String>) -> El {
+    let label: String = label.into();
+    el().role("button").focusable(true).h(CONTROL_H).px(12.0).radius(RADIUS_MD).center_y()
+        .fill(p.control).hover_fill(p.control_hover).border(1.0, p.border_subtle)
+        .child(text(label).font(BODY).color(p.text))
+}
+
+/// A danger-coloured text button, for destructive actions such as delete and remove.
+pub fn danger_text(p: &Palette, label: impl Into<String>) -> El {
+    let label: String = label.into();
+    el().role("button").focusable(true).h(CONTROL_H).px(10.0).radius(RADIUS_MD).center_y()
+        .child(text(label).font(BODY).color(p.danger))
+}
+
+/// A square icon-only button.
+pub fn icon_button(p: &Palette, glyph: &str) -> El {
+    el().role("button").focusable(true).size(28.0, 28.0).radius(RADIUS_MD).center()
+        .hover_fill(p.control_hover)
+        .child(icon(glyph, 16.0, p.text_secondary))
+}
+
+/// A small pill that toggles: accent when active, control-tinted otherwise.
+pub fn chip(p: &Palette, label: impl Into<String>, active: bool) -> El {
+    let label: String = label.into();
+    el().role("button").focusable(true).h(26.0).px(10.0).radius(RADIUS_SM).center_y()
+        .fill(if active { p.accent_soft } else { p.control })
+        .border(1.0, if active { p.accent.alpha(0.35) } else { p.border_subtle })
+        .child(text(label).font(LABEL).color(if active { p.accent } else { p.text_secondary }))
+}
+
+/// A panel for one item: a task, a session, a project.
+pub fn card(p: &Palette) -> El {
+    col().w_full().radius(RADIUS_LG).fill(p.raised).border(1.0, p.border_subtle).padding(12.0).gap(6.0)
+}
+
+/// An uppercase section caption, such as AGENT or TASK.
+pub fn caption(p: &Palette, label: &str) -> El {
+    text(label.to_uppercase()).font(CAPTION).color(p.text_tertiary)
+}
+
+/// Secondary text: folders, ages and counts.
+pub fn detail(p: &Palette, label: impl Into<String>) -> El {
+    let label: String = label.into();
+    text(label).font(LABEL).color(p.text_secondary)
+}
+
+/// A round status dot.
+pub fn dot(color: Color) -> El {
+    el().size(8.0, 8.0).radius(4.0).fill(color)
+}
+
+/// A one-line input well. The caller sets its width: `w_full()` in a column, `grow(1.0)` in a row.
+pub fn input_line(p: &Palette, field: El) -> El {
+    el().min_w(0.0).h(CONTROL_H).px(10.0).radius(RADIUS_MD).fill(p.input)
+        .border(1.0, p.border_subtle).center_y()
+        .child(field)
+}
+
+/// A multi-line input well, which grows with its text.
+pub fn input_area(p: &Palette, field: El) -> El {
+    el().w_full().min_w(0.0).px(10.0).py(8.0).radius(RADIUS_MD).fill(p.input)
+        .border(1.0, p.border_subtle)
+        .child(field)
 }

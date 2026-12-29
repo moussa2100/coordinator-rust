@@ -1,10 +1,11 @@
-//! Everything the UI can ask the app to do. Widgets queue these; `apply` runs them after drawing.
+//! Everything the UI can ask the app to do. Views attach these to presses; `apply` runs them.
 
 use super::AgentApp;
 use crate::db::Status;
 use crate::sessions::Agent;
 use crate::tab::Tab;
 
+#[derive(Clone)]
 pub enum Action {
     SetAgent(Agent),
     Refresh,
@@ -13,32 +14,44 @@ pub enum Action {
     Activate(usize),
     Close(usize),
     Restart(usize),
+    ShowSessions,
+    ShowBoard,
     ShowProjects,
+    CloseProjects,
     AddProject,
     BrowseProjectFolder,
     OpenProject(usize),
     RemoveProject(usize),
-    ShowTasks,
     /// Opens the editor for a new task in this column. Nothing is written until Create.
     NewTask(Status),
     SetStatus(i64, Status),
+    /// Sets the status of the task being created. It is saved with the task.
+    DraftStatus(Status),
     DeleteTask(i64),
     OpenTaskDetail(i64),
+    CloseTaskDetail,
     SaveTaskDetail,
     /// Starts a new session under the task. It is linked once its transcript appears.
     NewTaskSession(i64),
     /// Links the session at this index in the sidebar list to the task.
     Attach(i64, usize),
     Unlink(i64, Agent, String),
-    RenameSession(Agent, String, String),
+    StartRename(Agent, String, String),
+    CommitRename,
+    CancelRename,
     OpenTab(Tab),
     SelectTask(Option<i64>),
+    ToggleTaskMenu,
     /// Shows only the tasks with this tag on the board. None shows every task.
     FilterTag(Option<String>),
     /// Opens the folder dialog and adds the folder to the task being edited.
     PickDraftRepo,
     /// Removes the folder at this index from the task being edited.
     RemoveDraftRepo(usize),
+    /// Completes the tag being typed with this name.
+    PickTag(String),
+    /// Enter in the tag field: completes the tag with the first suggestion, if any.
+    SubmitTag,
     /// Searches the agent's past sessions for this text.
     SearchStart(String),
     SearchClear,
@@ -60,30 +73,51 @@ impl AgentApp {
             Action::Activate(i) => self.activate_tab(i),
             Action::Close(i) => self.close_tab(i),
             Action::Restart(i) => self.restart_tab(i),
+            Action::ShowSessions => self.show_board = false,
+            Action::ShowBoard => {
+                self.show_board = true;
+                self.task_error = None;
+                self.reload_tasks();
+            }
             Action::ShowProjects => self.show_projects_window(),
+            Action::CloseProjects => self.show_projects = false,
             Action::AddProject => self.add_project(),
             Action::BrowseProjectFolder => self.browse_project_folder(),
             Action::OpenProject(i) => self.open_project(i),
             Action::RemoveProject(i) => self.remove_project(i),
-            Action::ShowTasks => self.show_tasks_window(),
             Action::NewTask(status) => self.open_new_task(status),
             Action::SetStatus(id, status) => self.set_status(id, status),
+            Action::DraftStatus(status) => {
+                if let Some(draft) = self.task_detail.as_mut() {
+                    draft.status = status;
+                }
+            }
             Action::DeleteTask(id) => self.delete_task(id),
             Action::OpenTaskDetail(id) => self.open_task_detail(id),
+            Action::CloseTaskDetail => self.task_detail = None,
             Action::SaveTaskDetail => self.save_task_detail(),
             Action::NewTaskSession(id) => self.new_task_session(id),
             Action::Attach(id, index) => self.attach_session(id, index),
             Action::Unlink(id, agent, session_id) => self.unlink_session(id, agent, &session_id),
-            Action::RenameSession(agent, session_id, name) => {
-                self.rename_session(agent, &session_id, &name)
-            }
+            Action::StartRename(agent, session_id, name) => self.start_rename(agent, session_id, name),
+            Action::CommitRename => self.commit_rename(),
+            Action::CancelRename => self.rename = None,
             Action::OpenTab(tab) => self.open_tab(tab),
-            Action::SelectTask(id) => self.selected_task = id,
+            Action::SelectTask(id) => {
+                self.selected_task = id;
+                self.task_menu_open = false;
+            }
+            Action::ToggleTaskMenu => self.task_menu_open = !self.task_menu_open,
             Action::FilterTag(tag) => self.tag_filter = tag,
             Action::PickDraftRepo => self.pick_draft_repo(),
             Action::RemoveDraftRepo(index) => self.remove_draft_repo(index),
+            Action::PickTag(name) => self.pick_tag(&name),
+            Action::SubmitTag => self.submit_tag(),
             Action::SearchStart(query) => self.start_search(query),
-            Action::SearchClear => self.clear_search(),
+            Action::SearchClear => {
+                self.search_text.clear();
+                self.clear_search();
+            }
         }
     }
 }

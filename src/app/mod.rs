@@ -1,4 +1,4 @@
-//! Application state and the eframe loop. Behavior lives in the submodules; drawing lives in `ui`.
+//! Application state and the poll loop. Behavior lives in the submodules; drawing lives in `ui`.
 
 mod action;
 mod launch;
@@ -17,15 +17,27 @@ use crate::search::SearchState;
 use crate::sessions::{self, Agent, SessionInfo};
 use crate::store;
 use crate::tab::{Slot, Tab};
-use crate::ui;
-use eframe::egui;
+use crate::terminal::EmbeddedTerminal;
+use crate::ui::terminal_view::{CELL_H, CELL_W};
+use rune::{KeyEvent, TextEdit, Tx};
 use std::collections::HashMap;
 use std::fs;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
+/// Poll cadence while a terminal runs: output is read on its own thread and drawn on the next poll.
+const TERMINAL_TICK: Duration = Duration::from_millis(33);
+/// Poll cadence otherwise: run status, pending links, and the periodic database check.
+const IDLE_TICK: Duration = Duration::from_millis(250);
 /// How often the task list is re-read, so tasks changed by the command line appear on their own.
 const DB_CHECK_EVERY: Duration = Duration::from_secs(2);
+
+/// A session whose name is being edited in the sidebar.
+pub struct Rename {
+    pub agent: Agent,
+    pub session_id: String,
+    pub draft: TextEdit,
+}
 
 pub struct AgentApp {
     pub(crate) agent: Agent,
@@ -42,29 +54,37 @@ pub struct AgentApp {
     /// The project opened last. None means the home folder.
     pub(crate) active_project: Option<Project>,
     pub(crate) show_projects: bool,
-    pub(crate) new_project_name: String,
-    pub(crate) new_project_path: String,
+    pub(crate) new_project_name: TextEdit,
+    pub(crate) new_project_path: TextEdit,
     pub(crate) project_error: Option<String>,
     pub(crate) task_rows: Vec<TaskRow>,
-    pub(crate) show_tasks: bool,
-    /// The task whose detail window is open. Its edits stay here until Save.
+    /// True while the board fills the content area, instead of the open terminal.
+    pub(crate) show_board: bool,
+    /// The task whose editor is open. Its edits stay here until Save.
     pub(crate) task_detail: Option<TaskDraft>,
     /// Tags used by any task, for the tag autocomplete.
     pub(crate) known_tags: Vec<String>,
     /// The tag the board shows. None shows every task.
     pub(crate) tag_filter: Option<String>,
     pub(crate) task_error: Option<String>,
-    /// Which sidebar session each task's "Attach" picker points at, keyed by task id.
-    pub(crate) attach_pick: HashMap<i64, usize>,
     /// The task the sidebar is filtered to. None shows every session in the project folder.
     pub(crate) selected_task: Option<i64>,
+    /// Whether the sidebar's task list is open.
+    pub(crate) task_menu_open: bool,
+    /// The session name being edited, if any.
+    pub(crate) rename: Option<Rename>,
+    pub(crate) search_text: TextEdit,
+    pub(crate) search: SearchState,
     /// When pending new sessions were last checked for their transcript.
     pub(crate) last_link: Instant,
     /// Last state each open run reported, keyed by run key. Used to notice a run that needs the user.
     pub(crate) run_states: HashMap<String, RunState>,
-    pub(crate) search: SearchState,
+    /// When run status files were last read.
+    pub(crate) last_run_check: Instant,
     /// When the task list was last re-read from the database.
     pub(crate) last_db_check: Instant,
+    /// Set when a tab opens or is shown, so the terminal takes the keyboard once it is live.
+    pub(crate) focus_pending: bool,
 }
 
 impl AgentApp {
@@ -119,21 +139,25 @@ impl AgentApp {
             projects,
             active_project,
             show_projects: false,
-            new_project_name: String::new(),
-            new_project_path: String::new(),
+            new_project_name: TextEdit::new(""),
+            new_project_path: TextEdit::new(""),
             project_error: None,
             task_rows: Vec::new(),
-            show_tasks: false,
+            show_board: false,
             task_detail: None,
             known_tags: Vec::new(),
             tag_filter: None,
             task_error: None,
-            attach_pick: HashMap::new(),
             selected_task: None,
+            task_menu_open: false,
+            rename: None,
+            search_text: TextEdit::new(""),
+            search: SearchState::default(),
             last_link: Instant::now(),
             run_states: HashMap::new(),
-            search: SearchState::default(),
+            last_run_check: Instant::now(),
             last_db_check: Instant::now(),
+            focus_pending: true,
         };
         app.refresh();
         app.reload_tasks();
@@ -165,38 +189,127 @@ impl AgentApp {
             Err(e) => self.status = format!("Could not rename session: {e}"),
         }
     }
-}
 
-impl AgentApp {
-    /// Re-reads the tasks every `DB_CHECK_EVERY`, so tasks the command line changes show up on their own.
-    fn check_db_changes(&mut self, ctx: &egui::Context) {
-        ctx.request_repaint_after(DB_CHECK_EVERY);
-        if self.last_db_check.elapsed() >= DB_CHECK_EVERY {
-            self.last_db_check = Instant::now();
-            self.reload_tasks();
-            self.poll_launch_requests();
+    /// Opens the name editor for a session, filled with its current name.
+    pub(crate) fn start_rename(&mut self, agent: Agent, session_id: String, name: String) {
+        self.rename = Some(Rename {
+            agent,
+            session_id,
+            draft: TextEdit::new(name),
+        });
+    }
+
+    /// Saves the name being edited and closes the editor.
+    pub(crate) fn commit_rename(&mut self) {
+        if let Some(r) = self.rename.take() {
+            let name = r.draft.text.trim().to_string();
+            self.rename_session(r.agent, &r.session_id, &name);
         }
     }
-}
 
-impl eframe::App for AgentApp {
-    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        self.start_active_tab();
-        self.link_pending_sessions(ctx);
-        self.poll_run_states(ctx);
+    /// Whether a dialog is over the window. Typed text and paste then go to the dialog, not the terminal.
+    pub(crate) fn overlay_open(&self) -> bool {
+        self.show_projects || self.task_detail.is_some()
+    }
+
+    /// The open tab's terminal, when its agent is running.
+    pub(crate) fn active_terminal(&self) -> Option<&EmbeddedTerminal> {
+        match self.active.and_then(|i| self.slots.get(i)) {
+            Some(Slot::Live(term)) => Some(term),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn active_terminal_mut(&mut self) -> Option<&mut EmbeddedTerminal> {
+        match self.active.and_then(|i| self.slots.get_mut(i)) {
+            Some(Slot::Live(term)) => Some(term),
+            _ => None,
+        }
+    }
+
+    /// Sends a key to the open agent. False when no agent runs or the key is not one it takes.
+    pub(crate) fn terminal_key(&mut self, ev: &KeyEvent) -> bool {
+        match self.active_terminal_mut() {
+            Some(t) => t.key(&ev.key, ev.mods),
+            None => false,
+        }
+    }
+
+    /// Right-click in the terminal: copies the selection if there is one, otherwise pastes the clipboard.
+    pub(crate) fn terminal_context_click(&mut self, tx: &mut Tx) {
+        if let Some(t) = self.active_terminal_mut() {
+            match t.take_selection_text() {
+                Some(text) => tx.copy(text),
+                None => t.paste_from_clipboard(),
+            }
+        }
+    }
+
+    /// Pasted text goes to the agent, unless a dialog has the keyboard.
+    pub(crate) fn paste_into_terminal(&mut self, text: &str) {
+        if self.overlay_open() {
+            return;
+        }
+        if let Some(t) = self.active_terminal_mut() {
+            t.paste_text(text);
+        }
+    }
+
+    /// Sizes the open agent's screen to the area the terminal view was given.
+    pub(crate) fn fit_terminal(&mut self, width: f32, height: f32) {
+        let rows = (height / CELL_H).floor().max(0.0) as u16;
+        let cols = (width / CELL_W).floor().max(0.0) as u16;
+        if let Some(t) = self.active_terminal_mut() {
+            t.resize(rows, cols);
+        }
+    }
+
+    fn any_live_terminal(&self) -> bool {
+        self.slots.iter().any(|s| matches!(s, Slot::Live(_)))
+    }
+
+    /// Runs the periodic work and says whether anything visible changed, so the window redraws only then.
+    /// Each call also schedules the next poll: fast while a terminal runs, slower otherwise.
+    pub(crate) fn poll(&mut self, tx: &mut Tx) -> bool {
+        let tick = if self.any_live_terminal() {
+            TERMINAL_TICK
+        } else {
+            IDLE_TICK
+        };
+        tx.wake_after(tick);
+
+        let mut changed = self.start_active_tab();
+        changed |= self.link_pending_sessions();
+        changed |= self.poll_run_states();
+        changed |= self.check_db_changes();
+        let searching = self.search.running;
         self.poll_search();
-        self.check_db_changes(ctx);
-
-        // Widgets only queue actions; they run after every panel has been drawn.
-        let mut actions: Vec<Action> = Vec::new();
-        ui::toolbar::show(ctx, self, &mut actions);
-        ui::sidebar::show(ctx, self, &mut actions);
-        ui::task_window::show(ctx, self, &mut actions);
-        ui::task_detail::show(ctx, self, &mut actions);
-        ui::project_window::show(ctx, self, &mut actions);
-        ui::central::show(ctx, self, &mut actions);
-        for action in actions {
-            self.apply(action);
+        changed |= searching;
+        for slot in &self.slots {
+            if let Slot::Live(term) = slot {
+                changed |= term.take_dirty();
+            }
         }
+        if self.focus_pending && self.active_terminal().is_some() {
+            tx.focus_when_shown("terminal", false);
+            self.focus_pending = false;
+        }
+        changed
     }
+
+    /// Re-reads the tasks every `DB_CHECK_EVERY`, so tasks the command line changes show up on their own.
+    fn check_db_changes(&mut self) -> bool {
+        if self.last_db_check.elapsed() < DB_CHECK_EVERY {
+            return false;
+        }
+        self.last_db_check = Instant::now();
+        self.reload_tasks();
+        self.poll_launch_requests();
+        true
+    }
+}
+
+/// The poll hook the window runs. See `AgentApp::poll`.
+pub fn poll(app: &mut AgentApp, _clock: f64, tx: &mut Tx) -> bool {
+    app.poll(tx)
 }

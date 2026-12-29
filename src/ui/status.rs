@@ -3,37 +3,54 @@
 use crate::app::AgentApp;
 use crate::hooks::RunState;
 use crate::sessions::SessionInfo;
-use crate::ui::theme;
-use eframe::egui;
+use crate::ui::theme::{self, Palette, LABEL};
+use rune::{row, text, Color, El};
 
-/// The status dot for the tab at `index`.
-pub fn tab_badge(ui: &mut egui::Ui, app: &AgentApp, index: usize) {
-    let Some(tab) = app.tabs.get(index) else {
-        return;
-    };
-    if let Some(state) = app.run_states.get(&tab.key) {
-        dot(ui, *state);
+/// The colour for a run state. Working is the accent, waiting needs the user, done is green.
+fn state_color(p: &Palette, state: RunState) -> Color {
+    match state {
+        RunState::Starting | RunState::Working => p.accent,
+        RunState::Waiting => p.warning,
+        RunState::Done => p.success,
     }
+}
+
+/// The status dot for the tab at `index`, when that tab's run has reported a state.
+pub fn tab_badge(s: &AgentApp, p: &Palette, index: usize) -> Option<El> {
+    let tab = s.tabs.get(index)?;
+    s.run_states
+        .get(&tab.key)
+        .map(|state| theme::dot(state_color(p, *state)))
 }
 
 /// The status dot for a session row, when one of the open tabs runs that session.
-pub fn session_badge(ui: &mut egui::Ui, app: &AgentApp, session: &SessionInfo) {
-    let tab = app.tabs.iter().find(|tab| {
+pub fn session_badge(s: &AgentApp, p: &Palette, session: &SessionInfo) -> Option<El> {
+    let tab = s.tabs.iter().find(|tab| {
         tab.agent == session.agent && tab.session_id.as_deref() == Some(session.id.as_str())
-    });
-    if let Some(state) = tab.and_then(|tab| app.run_states.get(&tab.key)) {
-        dot(ui, *state);
-    }
+    })?;
+    s.run_states
+        .get(&tab.key)
+        .map(|state| theme::dot(state_color(p, *state)))
 }
 
-/// A round dot in the state's colour. The hover text says what it means.
-fn dot(ui: &mut egui::Ui, state: RunState) {
-    let (color, meaning) = match state {
-        RunState::Starting | RunState::Working => (theme::ACCENT, "Working"),
-        RunState::Waiting => (theme::WARNING, "Waiting for you"),
-        RunState::Done => (theme::SUCCESS, "Done"),
-    };
-    let (rect, response) = ui.allocate_exact_size(egui::vec2(8.0, 8.0), egui::Sense::hover());
-    ui.painter().circle_filled(rect.center(), 4.0, color);
-    response.on_hover_text(meaning);
+/// How many runs are working, waiting and done.
+pub fn counts(s: &AgentApp) -> (usize, usize, usize) {
+    let mut out = (0, 0, 0);
+    for state in s.run_states.values() {
+        match state {
+            RunState::Starting | RunState::Working => out.0 += 1,
+            RunState::Waiting => out.1 += 1,
+            RunState::Done => out.2 += 1,
+        }
+    }
+    out
+}
+
+/// A coloured dot, a count and a word, such as "2 working".
+pub fn count_chip(p: &Palette, color: Color, n: usize, word: &str) -> El {
+    row()
+        .gap(6.0)
+        .center_y()
+        .child(theme::dot(color))
+        .child(text(format!("{n} {word}")).font(LABEL).color(p.text_secondary))
 }

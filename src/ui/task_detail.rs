@@ -1,308 +1,305 @@
-//! The task detail window: the task's fields and tags, its sessions, and the controls to start
-//! a new session under the task or attach an existing one.
+//! The task editor: a dialog over the window with the task's fields, tags, folders, prompt, notes,
+//! and the sessions linked to it.
 
 use crate::app::{Action, AgentApp, TaskDraft, TaskRow};
-use crate::db::{Status, Task, TaskSession};
-use crate::sessions::{Agent, SessionInfo};
+use crate::db::Status;
+use crate::sessions::Agent;
 use crate::tab::Tab;
-use crate::ui::{sidebar, tag_field, theme};
-use eframe::egui;
+use crate::ui::theme::{self, Palette, BODY, BODY_STRONG, LABEL, RADIUS_XL, TITLE};
+use crate::ui::{press, tag_field};
+use rune::{col, el, row, text, text_input, El, ScrollSpec, Tx};
 
-pub fn show(ctx: &egui::Context, app: &mut AgentApp, actions: &mut Vec<Action>) {
-    let AgentApp {
-        task_rows,
-        task_detail,
-        tabs,
-        sessions,
-        attach_pick,
-        agent,
-        known_tags,
-        task_error,
-        ..
-    } = app;
-    let Some(editing) = task_detail.as_ref().map(|d| d.task_id) else {
-        return;
+/// The editor panel. The window wraps it in a dialog overlay.
+pub fn panel(s: &AgentApp, p: &Palette) -> El {
+    let Some(draft) = s.task_detail.as_ref() else {
+        return el();
     };
-    let row = match editing {
-        Some(id) => match task_rows.iter().find(|r| r.task.id == id) {
-            Some(row) => Some(row),
-            None => {
-                // The task was deleted elsewhere, so there is nothing left to edit.
-                *task_detail = None;
-                return;
-            }
-        },
-        None => None,
-    };
-    let Some(draft) = task_detail.as_mut() else {
-        return;
-    };
-    let pending = editing.is_some_and(|id| {
-        tabs.iter()
-            .any(|t| t.task_id == Some(id) && t.session_id.is_none())
-    });
-    let mut unused = 0;
-    let pick = match editing {
-        Some(id) => attach_pick.entry(id).or_insert(0),
-        None => &mut unused,
-    };
-    let title = match editing {
+    let saved = draft
+        .task_id
+        .and_then(|id| s.task_rows.iter().find(|r| r.task.id == id));
+    let title = match draft.task_id {
         Some(id) => format!("Task #{id}"),
         None => "New task".to_string(),
     };
-
-    let mut open = true;
-    egui::Window::new(title)
-        .open(&mut open)
-        .default_width(640.0)
-        .default_height(700.0)
-        .show(ctx, |ui| {
-            egui::ScrollArea::vertical().show(ui, |ui| {
-                let view = View {
-                    row,
-                    known_tags: known_tags.as_slice(),
-                    error: task_error.as_deref(),
-                    sidebar: sessions.as_slice(),
-                    pending,
-                    agent: *agent,
-                };
-                body(ui, &view, draft, pick, actions);
-            });
-        });
-    if !open {
-        *task_detail = None;
-    }
-}
-
-/// What the detail window reads while it draws.
-struct View<'a> {
-    /// The saved task, or None while a new task is being written.
-    row: Option<&'a TaskRow>,
-    /// Tags already in use, for the tag autocomplete.
-    known_tags: &'a [String],
-    /// The last failed save, shown here so it is not hidden behind this window.
-    error: Option<&'a str>,
-    /// The sidebar's sessions, for attaching an existing one.
-    sidebar: &'a [SessionInfo],
-    /// A new session under this task has started and is not linked yet.
-    pending: bool,
-    agent: Agent,
-}
-
-fn body(
-    ui: &mut egui::Ui,
-    view: &View,
-    draft: &mut TaskDraft,
-    pick: &mut usize,
-    actions: &mut Vec<Action>,
-) {
-    if let Some(err) = view.error {
-        ui.colored_label(theme::DANGER, err);
-    }
-    ui.horizontal(|ui| {
-        ui.label(theme::detail("Status"));
-        match view.row {
-            Some(row) => status_combo(ui, row.task.id, row.task.status, actions),
-            None => status_select(ui, &mut draft.status),
-        }
-        if let Some(row) = view.row {
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let delete = egui::Button::new(egui::RichText::new(format!("{} Delete task", theme::icon::DELETE)).color(theme::DANGER));
-                if ui.add(delete).clicked() {
-                    actions.push(Action::DeleteTask(row.task.id));
-                }
-            });
-        }
-    });
-    ui.add_space(8.0);
-
-    field(ui, "Title", |ui| {
-        ui.add(egui::TextEdit::singleline(&mut draft.text.title).desired_width(f32::INFINITY));
-    });
-    field(ui, "Tags (comma separated)", |ui| {
-        tag_field::show(ui, ("task-tags", draft.task_id), &mut draft.tags, view.known_tags);
-        ui.horizontal_wrapped(|ui| {
-            for tag in tag_field::parse(&draft.tags) {
-                theme::tag_chip(ui, &tag);
-            }
-        });
-    });
-    field(ui, "Jira ticket", |ui| {
-        ui.add(
-            egui::TextEdit::singleline(&mut draft.text.jira_ticket)
-                .hint_text("PROJ-123")
-                .desired_width(f32::INFINITY),
-        );
-    });
-    field(ui, "Description", |ui| {
-        ui.add(
-            egui::TextEdit::multiline(&mut draft.text.description)
-                .desired_rows(4)
-                .desired_width(f32::INFINITY),
-        );
-    });
-    field(ui, "Context brief. Sent to every session started under this task.", |ui| {
-        ui.add(
-            egui::TextEdit::multiline(&mut draft.text.brief)
-                .desired_rows(4)
-                .desired_width(f32::INFINITY),
-        );
-    });
-    field(ui, "Extra folders. The task's sessions can read them, too.", |ui| {
-        for (index, repo) in draft.repos.iter().enumerate() {
-            ui.horizontal(|ui| {
-                if ui.small_button(format!("{} Remove", theme::icon::CLOSE)).clicked() {
-                    actions.push(Action::RemoveDraftRepo(index));
-                }
-                ui.add(egui::Label::new(repo.as_str()).truncate());
-            });
-        }
-        if ui.button(format!("{} Add folder", theme::icon::PLUS)).clicked() {
-            actions.push(Action::PickDraftRepo);
-        }
-        ui.weak("Brief and folders apply to sessions started after you save.");
-    });
-    field(ui, "Prompt", |ui| {
-        ui.add(
-            egui::TextEdit::multiline(&mut draft.text.prompt)
-                .desired_rows(5)
-                .desired_width(f32::INFINITY),
-        );
-        if ui.button(format!("{} Copy prompt", theme::icon::COPY)).clicked() {
-            ui.ctx().copy_text(draft.text.prompt.clone());
-        }
-    });
-    field(ui, "Notes", |ui| {
-        ui.add(
-            egui::TextEdit::multiline(&mut draft.text.notes)
-                .desired_rows(6)
-                .desired_width(f32::INFINITY),
-        );
-    });
-
-    ui.horizontal(|ui| {
-        let label = if view.row.is_some() {
-            format!("{} Save changes", theme::icon::SAVE)
-        } else {
-            format!("{} Create task", theme::icon::PLUS)
-        };
-        if ui.add(theme::primary_button(label)).clicked() {
-            actions.push(Action::SaveTaskDetail);
-        }
-    });
-
-    // Sessions can only be linked to a saved task.
-    let Some(row) = view.row else {
-        return;
+    let save_label = if saved.is_some() {
+        "Save changes"
+    } else {
+        "Create task"
     };
-    let task: &Task = &row.task;
-    ui.add_space(10.0);
-    ui.separator();
-    ui.strong(format!("Sessions ({})", row.sessions.len()));
-    ui.add_space(4.0);
-    sidebar::agent_switch(ui, view.agent, actions);
-    ui.add_space(4.0);
-    let label = format!("{} New {} session", theme::icon::NEW_SESSION, view.agent.label());
-    if ui.add(theme::primary_button(label)).clicked() {
-        actions.push(Action::NewTaskSession(task.id));
+
+    let mut footer = row().w_full().gap(8.0).center_y().child(
+        theme::primary(p, save_label).on_press(press(Action::SaveTaskDetail)),
+    );
+    if let Some(r) = saved {
+        footer = footer
+            .child(el().grow(1.0))
+            .child(theme::danger_text(p, "Delete task").on_press(press(Action::DeleteTask(r.task.id))));
     }
-    if view.pending {
-        ui.label(theme::detail(
-            "A new session is starting. It is linked here once its transcript appears.",
-        ));
+
+    col()
+        .w(640.0)
+        .h(680.0)
+        .radius(RADIUS_XL)
+        .fill(p.overlay)
+        .border(1.0, p.border)
+        .padding(20.0)
+        .gap(12.0)
+        .child(
+            row()
+                .w_full()
+                .gap(8.0)
+                .center_y()
+                .child(text(title).font(TITLE).color(p.text).grow(1.0))
+                .child(theme::icon_button(p, theme::icon::CLOSE).on_press(press(Action::CloseTaskDetail))),
+        )
+        .child(
+            col()
+                .grow(1.0)
+                .min_h(0.0)
+                .w_full()
+                .gap(12.0)
+                .scroll(ScrollSpec::default())
+                .children(body(s, p, draft, saved)),
+        )
+        .child(footer)
+}
+
+/// Every field of the editor, top to bottom, then the sessions section for a saved task.
+fn body(s: &AgentApp, p: &Palette, draft: &TaskDraft, saved: Option<&TaskRow>) -> Vec<El> {
+    let mut out: Vec<El> = Vec::new();
+    if let Some(err) = s.task_error.as_deref() {
+        out.push(text(err).font(LABEL).color(p.danger).wrap());
     }
-    ui.add_space(6.0);
-    linked_sessions(ui, task.id, &row.sessions, actions);
-    ui.add_space(6.0);
-    attach_row(ui, task.id, view.sidebar, pick, actions);
-}
-
-/// A label above a full-width input.
-fn field(ui: &mut egui::Ui, label: &str, add: impl FnOnce(&mut egui::Ui)) {
-    ui.label(theme::detail(label));
-    add(ui);
-    ui.add_space(6.0);
-}
-
-fn status_combo(ui: &mut egui::Ui, task_id: i64, status: Status, actions: &mut Vec<Action>) {
-    egui::ComboBox::from_id_salt(("detail-status", task_id))
-        .selected_text(status.label())
-        .show_ui(ui, |ui| {
-            for s in Status::ALL {
-                if ui.selectable_label(s == status, s.label()).clicked() {
-                    actions.push(Action::SetStatus(task_id, s));
-                }
-            }
-        });
-}
-
-/// Status picker for a task that is not saved yet. Saving creates the task in this status.
-fn status_select(ui: &mut egui::Ui, status: &mut Status) {
-    egui::ComboBox::from_id_salt("new-task-status")
-        .selected_text(status.label())
-        .show_ui(ui, |ui| {
-            for s in Status::ALL {
-                ui.selectable_value(status, s, s.label());
-            }
-        });
-}
-
-/// The sessions linked to the task, from any agent and folder.
-fn linked_sessions(ui: &mut egui::Ui, task_id: i64, links: &[TaskSession], actions: &mut Vec<Action>) {
-    if links.is_empty() {
-        ui.weak("No sessions linked to this task yet.");
-        return;
+    out.push(status_row(p, draft, saved));
+    out.push(field(p, "Title", theme::input_line(p, line(&draft.title, "task-title", "What needs doing?", p, |d| &mut d.title)).w_full()));
+    out.push(tags_field(s, p, draft));
+    out.push(field(p, "Jira ticket", theme::input_line(p, line(&draft.jira_ticket, "task-jira", "PROJ-123", p, |d| &mut d.jira_ticket)).w_full()));
+    out.push(field(p, "Description", theme::input_area(p, area(&draft.description, "task-description", p, |d| &mut d.description))));
+    out.push(field(p, "Context brief. Sent to every session started under this task.", theme::input_area(p, area(&draft.brief, "task-brief", p, |d| &mut d.brief))));
+    out.push(folders_field(p, draft));
+    out.push(field(p, "Prompt", prompt_field(p, draft)));
+    out.push(field(p, "Notes", theme::input_area(p, area(&draft.notes, "task-notes", p, |d| &mut d.notes))));
+    if let Some(r) = saved {
+        out.push(sessions_section(s, p, r));
     }
-    for link in links {
-        theme::card(ui, |ui| {
-            ui.add(egui::Label::new(egui::RichText::new(link.title.as_str()).strong()).truncate());
-            let agent = Agent::from_key(&link.agent);
-            let who = agent.map_or(link.agent.as_str(), |a| a.label());
-            ui.add(egui::Label::new(theme::detail(format!("{who} · {}", link.cwd))).truncate());
-            if let Some(agent) = agent {
-                ui.horizontal(|ui| {
-                    if ui.button(format!("{} Open", theme::icon::OPEN)).clicked() {
-                        let mut tab = Tab::resume(agent, &link.session_id, &link.cwd, &link.title);
-                        tab.brief_task = Some(task_id);
-                        actions.push(Action::OpenTab(tab));
-                    }
-                    if ui.small_button(format!("{} Unlink", theme::icon::UNLINK)).clicked() {
-                        actions.push(Action::Unlink(task_id, agent, link.session_id.clone()));
-                    }
-                });
-            }
-        });
-        ui.add_space(4.0);
+    out
+}
+
+/// A label above one field.
+fn field(p: &Palette, label: &str, input: El) -> El {
+    col()
+        .w_full()
+        .gap(6.0)
+        .child(theme::detail(p, label))
+        .child(input)
+}
+
+/// A one-line text field bound to a draft field. `pick` finds that field in the draft.
+fn line(
+    edit: &rune::TextEdit,
+    key: &'static str,
+    hint: &str,
+    p: &Palette,
+    pick: fn(&mut TaskDraft) -> &mut rune::TextEdit,
+) -> El {
+    text_input(edit, BODY)
+        .key(key)
+        .label(hint)
+        .single_line()
+        .grow(1.0)
+        .color(p.text)
+        .placeholder(hint, p.text_tertiary)
+        .on_edit_opt(move |s: &mut AgentApp| s.task_detail.as_mut().map(pick))
+}
+
+/// A multi-line text field bound to a draft field.
+fn area(
+    edit: &rune::TextEdit,
+    key: &'static str,
+    p: &Palette,
+    pick: fn(&mut TaskDraft) -> &mut rune::TextEdit,
+) -> El {
+    text_input(edit, BODY)
+        .key(key)
+        .min_h(72.0)
+        .color(p.text)
+        .on_edit_opt(move |s: &mut AgentApp| s.task_detail.as_mut().map(pick))
+}
+
+/// The status choices. A saved task's status is written at once; a new task keeps it until Create.
+fn status_row(p: &Palette, draft: &TaskDraft, saved: Option<&TaskRow>) -> El {
+    let current = saved.map_or(draft.status, |r| r.task.status);
+    let chips: Vec<El> = Status::ALL
+        .into_iter()
+        .map(|st| {
+            let action = match saved {
+                Some(r) => Action::SetStatus(r.task.id, st),
+                None => Action::DraftStatus(st),
+            };
+            theme::chip(p, st.label(), st == current).on_press(press(action))
+        })
+        .collect();
+    col()
+        .w_full()
+        .gap(6.0)
+        .child(theme::detail(p, "Status"))
+        .child(row().w_full().gap(4.0).scroll_x().children(chips))
+}
+
+/// The tags field, the suggestions for the tag being typed, and the tags so far as chips.
+fn tags_field(s: &AgentApp, p: &Palette, draft: &TaskDraft) -> El {
+    let typed_text = draft.tags.text.clone();
+    let start = typed_text.rfind(',').map_or(0, |i| i + 1);
+    let typed = typed_text[start..].trim().to_string();
+    let found = tag_field::suggestions(&s.known_tags, &typed_text[..start], &typed);
+    let input = text_input(&draft.tags, BODY)
+        .key("task-tags")
+        .label("Tags, comma separated")
+        .single_line()
+        .grow(1.0)
+        .color(p.text)
+        .placeholder("backend, urgent", p.text_tertiary)
+        .on_edit_opt(|s: &mut AgentApp| s.task_detail.as_mut().map(|d| &mut d.tags))
+        .on_submit(submit_tag);
+    let suggestions: Vec<El> = found
+        .iter()
+        .map(|name| tag_field::tag_chip(name).on_press(press(Action::PickTag(name.clone()))))
+        .collect();
+    let current: Vec<El> = tag_field::parse(&typed_text)
+        .iter()
+        .map(|name| tag_field::tag_chip(name))
+        .collect();
+    let mut column = field(p, "Tags (comma separated)", theme::input_line(p, input).w_full());
+    if !suggestions.is_empty() {
+        column = column.child(row().w_full().gap(4.0).children(suggestions));
+    }
+    column.child(row().w_full().gap(4.0).children(current))
+}
+
+/// Enter in the tag field completes the tag with the first suggestion.
+fn submit_tag(s: &mut AgentApp, _tx: &mut Tx) {
+    s.apply(Action::SubmitTag);
+}
+
+/// Extra folders the task's sessions can read, with Remove, and the Add folder button.
+fn folders_field(p: &Palette, draft: &TaskDraft) -> El {
+    let mut rows: Vec<El> = Vec::new();
+    for (index, repo) in draft.repos.iter().enumerate() {
+        rows.push(
+            row()
+                .w_full()
+                .gap(6.0)
+                .center_y()
+                .child(el().grow(1.0).min_w(0.0).child(text(repo.as_str()).font(BODY).color(p.text).truncate()))
+                .child(theme::danger_text(p, "Remove").on_press(press(Action::RemoveDraftRepo(index)))),
+        );
+    }
+    field(
+        p,
+        "Extra folders. The task's sessions can read them, too.",
+        col().w_full().gap(6.0).children(rows),
+    )
+    .child(
+        row()
+            .w_full()
+            .gap(8.0)
+            .center_y()
+            .child(theme::ghost(p, "Add folder").on_press(press(Action::PickDraftRepo)))
+            .child(theme::detail(p, "Brief and folders apply to sessions started after you save.")),
+    )
+}
+
+/// The prompt, with a button that copies it to the clipboard.
+fn prompt_field(p: &Palette, draft: &TaskDraft) -> El {
+    col()
+        .w_full()
+        .gap(6.0)
+        .child(theme::input_area(p, area(&draft.prompt, "task-prompt", p, |d| &mut d.prompt)))
+        .child(
+            row()
+                .w_full()
+                .child(theme::ghost(p, "Copy prompt").on_press(copy_prompt)),
+        )
+}
+
+/// Copies the prompt in the editor to the clipboard.
+fn copy_prompt(s: &mut AgentApp, tx: &mut Tx) {
+    if let Some(draft) = s.task_detail.as_ref() {
+        tx.copy(draft.prompt.text.clone());
     }
 }
 
-/// Picker of the sidebar's sessions plus the Attach button that links the chosen one to the task.
-fn attach_row(
-    ui: &mut egui::Ui,
-    task_id: i64,
-    sidebar: &[SessionInfo],
-    pick: &mut usize,
-    actions: &mut Vec<Action>,
-) {
-    if sidebar.is_empty() {
-        ui.weak("No sessions for this agent in the project folder to attach.");
-        return;
+/// The sessions linked to a saved task, the controls to start or attach one, and the sessions in the folder to pick from.
+fn sessions_section(s: &AgentApp, p: &Palette, r: &TaskRow) -> El {
+    let task_id = r.task.id;
+    let pending = s
+        .tabs
+        .iter()
+        .any(|t| t.task_id == Some(task_id) && t.session_id.is_none());
+    let mut out = col()
+        .w_full()
+        .gap(8.0)
+        .child(el().w_full().h(1.0).fill(p.border_subtle))
+        .child(text(format!("Sessions ({})", r.sessions.len())).font(BODY_STRONG).color(p.text))
+        .child(agent_chips(p, s.agent));
+    out = out.child(
+        theme::primary(p, format!("New {} session", s.agent.label()))
+            .on_press(press(Action::NewTaskSession(task_id))),
+    );
+    if pending {
+        out = out.child(theme::detail(p, "A new session is starting. It is linked here once its transcript appears."));
     }
-    let idx = (*pick).min(sidebar.len() - 1);
-    *pick = idx;
-    ui.label(theme::detail("Attach an existing session"));
-    ui.horizontal(|ui| {
-        egui::ComboBox::from_id_salt(("attach", task_id))
-            .width(ui.available_width() - 80.0)
-            .selected_text(sidebar[idx].name.as_str())
-            .show_ui(ui, |ui| {
-                for (i, s) in sidebar.iter().enumerate() {
-                    ui.selectable_value(&mut *pick, i, s.name.as_str());
-                }
-            });
-        if ui.button(format!("{} Attach", theme::icon::ATTACH)).clicked() {
-            actions.push(Action::Attach(task_id, idx));
-        }
-    });
+    for link in &r.sessions {
+        out = out.child(linked_session(p, link, task_id));
+    }
+    out = out.child(attach_list(s, p, task_id));
+    out
 }
 
+/// Segmented agent chips for the sessions section.
+fn agent_chips(p: &Palette, current: Agent) -> El {
+    let chips: Vec<El> = Agent::ALL
+        .into_iter()
+        .map(|a| theme::chip(p, a.label(), a == current).on_press(press(Action::SetAgent(a))))
+        .collect();
+    row().w_full().gap(4.0).children(chips)
+}
+
+fn linked_session(p: &Palette, link: &crate::db::TaskSession, task_id: i64) -> El {
+    let agent = Agent::from_key(&link.agent);
+    let who = agent.map_or(link.agent.as_str(), |a| a.label());
+    let mut actions = row().w_full().gap(6.0).center_y();
+    if let Some(agent) = agent {
+        let mut tab = Tab::resume(agent, &link.session_id, &link.cwd, &link.title);
+        tab.brief_task = Some(task_id);
+        actions = actions
+            .child(theme::ghost(p, "Open").on_press(press(Action::OpenTab(tab))))
+            .child(theme::ghost(p, "Unlink").on_press(press(Action::Unlink(task_id, agent, link.session_id.clone()))));
+    }
+    theme::card(p)
+        .child(text(link.title.as_str()).font(BODY_STRONG).color(p.text).truncate())
+        .child(theme::detail(p, format!("{who} · {}", link.cwd)).truncate())
+        .child(actions)
+}
+
+/// The sessions of the sidebar's folder, each with an Attach button that links it to the task.
+fn attach_list(s: &AgentApp, p: &Palette, task_id: i64) -> El {
+    let mut out = col()
+        .w_full()
+        .gap(6.0)
+        .child(theme::caption(p, "Attach an existing session"));
+    if s.sessions.is_empty() {
+        return out.child(theme::detail(p, "No sessions for this agent in the project folder to attach."));
+    }
+    for (index, sess) in s.sessions.iter().enumerate() {
+        out = out.child(
+            row()
+                .w_full()
+                .gap(8.0)
+                .center_y()
+                .child(el().grow(1.0).min_w(0.0).child(text(sess.name.as_str()).font(BODY).color(p.text).truncate()))
+                .child(theme::ghost(p, "Attach").on_press(press(Action::Attach(task_id, index)))),
+        );
+    }
+    out
+}

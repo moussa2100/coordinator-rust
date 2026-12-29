@@ -1,24 +1,29 @@
-//! Top toolbar: the app name, the windows for projects and tasks, and the open folder.
+//! Top toolbar of the main area: the view's title, the open project, and the main actions.
 
 use crate::app::{Action, AgentApp};
-use crate::ui::theme;
-use eframe::egui;
+use crate::ui::theme::{self, Palette, LABEL, TITLE, TOOLBAR_H};
+use crate::ui::press;
+use rune::{col, row, text, El};
 
-pub fn show(ctx: &egui::Context, app: &AgentApp, actions: &mut Vec<Action>) {
-    egui::TopBottomPanel::top("toolbar")
-        .frame(egui::Frame::new().fill(theme::BG_PANEL).inner_margin(egui::Margin::symmetric(12, 8)))
-        .show(ctx, |ui| {
-            ui.horizontal(|ui| {
-                ui.label(egui::RichText::new("Fleet").strong().size(16.0));
-                ui.separator();
-                if ui.button(format!("{} Projects", theme::icon::PROJECTS)).clicked() {
-                    actions.push(Action::ShowProjects);
-                }
-                if ui.button(format!("{} Tasks", theme::icon::TASKS)).clicked() {
-                    actions.push(Action::ShowTasks);
-                }
-                ui.separator();
-                ui.add(egui::Label::new(theme::detail(app.project_label())).truncate());
-            });
-        });
+pub fn view(s: &AgentApp, p: &Palette) -> El {
+    let title = if s.show_board { "Board" } else { "Sessions" };
+    row()
+        .w_full()
+        .h(TOOLBAR_H)
+        .px(16.0)
+        .gap(10.0)
+        .center_y()
+        .child(
+            col()
+                .grow(1.0)
+                .min_w(0.0)
+                .gap(2.0)
+                .child(text(title).font(TITLE).color(p.text))
+                .child(text(s.project_label()).font(LABEL).color(p.text_tertiary).truncate()),
+        )
+        .child(theme::ghost(p, "Projects").on_press(press(Action::ShowProjects)))
+        .child(
+            theme::primary(p, format!("New {} session", s.agent.label()))
+                .on_press(press(Action::New)),
+        )
 }

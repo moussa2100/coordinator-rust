@@ -1,6 +1,7 @@
-//! Comma-separated tag input. Tags already in use are suggested while the current tag is typed.
+//! Tag input helpers: parsing the comma-separated text, suggesting known tags, and the tag chips.
 
-use eframe::egui;
+use crate::ui::theme::{self, LABEL, RADIUS_SM};
+use rune::{el, text, El};
 
 /// The tags in a comma-separated string, trimmed, with blanks dropped.
 pub fn parse(text: &str) -> Vec<String> {
@@ -11,45 +12,21 @@ pub fn parse(text: &str) -> Vec<String> {
         .collect()
 }
 
-/// A text box for comma-separated tags. Below it, known tags matching the tag being typed.
-/// Clicking a suggestion, or pressing Enter, completes the tag and starts the next one.
-pub fn show(ui: &mut egui::Ui, id_salt: impl std::hash::Hash, text: &mut String, known: &[String]) {
-    let edit = ui.add(
-        egui::TextEdit::singleline(text)
-            .id_salt(id_salt)
-            .hint_text("backend, urgent")
-            .desired_width(f32::INFINITY),
-    );
+/// The text after completing the tag being typed with `name`: the earlier tags, then `name`, then a comma.
+pub fn complete(text: &str, name: &str) -> String {
     let start = text.rfind(',').map_or(0, |i| i + 1);
-    let typed = text[start..].trim().to_string();
-    let suggestions = suggestions(known, &text[..start], &typed);
-
-    let enter = edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-    let mut picked = if enter { suggestions.first().cloned() } else { None };
-    if !suggestions.is_empty() {
-        ui.horizontal_wrapped(|ui| {
-            for name in &suggestions {
-                if ui.small_button(name.as_str()).clicked() {
-                    picked = Some(name.clone());
-                }
-            }
-        });
-    }
-    if let Some(name) = picked {
-        let head = text[..start].trim();
-        let joined = if head.is_empty() {
-            name
-        } else {
-            format!("{head} {name}")
-        };
-        *text = format!("{joined}, ");
-        edit.request_focus();
-    }
+    let head = text[..start].trim();
+    let joined = if head.is_empty() {
+        name.to_string()
+    } else {
+        format!("{head} {name}")
+    };
+    format!("{joined}, ")
 }
 
 /// Known tags that contain `typed` (case ignored), prefix matches first, excluding tags already
 /// listed before the current one and the exact typed name. Empty when nothing is typed.
-fn suggestions(known: &[String], done: &str, typed: &str) -> Vec<String> {
+pub fn suggestions(known: &[String], done: &str, typed: &str) -> Vec<String> {
     if typed.is_empty() {
         return Vec::new();
     }
@@ -66,4 +43,17 @@ fn suggestions(known: &[String], done: &str, typed: &str) -> Vec<String> {
     found.sort_by_key(|k| !k.to_lowercase().starts_with(&typed));
     found.truncate(6);
     found
+}
+
+/// A tag as a chip in its own colour, which comes from its name.
+pub fn tag_chip(name: &str) -> El {
+    let color = theme::tag_color(name);
+    el()
+        .h(22.0)
+        .px(8.0)
+        .radius(RADIUS_SM)
+        .center_y()
+        .fill(color.alpha(0.16))
+        .border(1.0, color.alpha(0.35))
+        .child(text(name).font(LABEL).color(color))
 }

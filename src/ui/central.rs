@@ -1,101 +1,124 @@
-//! Central panel: the tab strip, the active agent's header, its terminal, and a status bar.
+//! The open session: the tab strip, the session's header, and its terminal (or its start-up state).
 
 use crate::app::{Action, AgentApp};
-use crate::tab::Slot;
-use crate::ui::theme;
-use eframe::egui;
+use crate::tab::{Slot, Tab};
+use crate::ui::theme::{self, Palette, BODY_STRONG, LABEL, RADIUS_SM, TITLE};
+use crate::ui::{press, status, terminal_view};
+use rune::{col, row, text, Color, El};
 
-pub fn show(ctx: &egui::Context, app: &mut AgentApp, actions: &mut Vec<Action>) {
-    // Bottom panels are added before the central panel so they keep their height.
-    egui::TopBottomPanel::bottom("status")
-        .frame(egui::Frame::new().fill(theme::BG_PANEL).inner_margin(egui::Margin::symmetric(12, 4)))
-        .show(ctx, |ui| {
-            ui.horizontal(|ui| {
-                ui.add(egui::Label::new(theme::detail(app.status.as_str())).truncate());
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.label(theme::detail(format!("{} open", app.tabs.len())));
-                });
-            });
-        });
-
-    egui::CentralPanel::default()
-        .frame(egui::Frame::new().fill(theme::BG_WINDOW).inner_margin(egui::Margin::same(12)))
-        .show(ctx, |ui| {
-            tab_strip(ui, app, actions);
-            ui.add_space(8.0);
-
-            let Some(i) = app.active.filter(|&i| i < app.tabs.len()) else {
-                empty_state(ui, app, actions);
-                return;
-            };
-            let tab = &app.tabs[i];
-            theme::card(ui, |ui| {
-                ui.horizontal(|ui| {
-                    ui.strong(tab.title.as_str());
-                    ui.label(theme::detail(format!("{} · {}", tab.agent.label(), tab.cwd)));
-                });
-            });
-            ui.add_space(8.0);
-            // The terminal takes whatever space remains below the header.
-            terminal(ui, app.slots.get_mut(i), i, actions);
-        });
+pub fn view(s: &AgentApp, p: &Palette) -> El {
+    let Some(i) = s.active.filter(|&i| i < s.tabs.len()) else {
+        return empty_state(s, p);
+    };
+    let tab = &s.tabs[i];
+    let header = theme::card(p).child(
+        row()
+            .w_full()
+            .gap(10.0)
+            .center_y()
+            .child(
+                col()
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .gap(2.0)
+                    .child(text(tab.title.as_str()).font(BODY_STRONG).color(p.text).truncate())
+                    .child(
+                        text(format!("{} · {}", tab.agent.label(), tab.cwd))
+                            .font(LABEL)
+                            .color(p.text_tertiary)
+                            .truncate(),
+                    ),
+            ),
+    );
+    col()
+        .grow(1.0)
+        .min_h(0.0)
+        .w_full()
+        .padding(12.0)
+        .gap(10.0)
+        .child(tab_strip(s, p))
+        .child(header)
+        .child(host(s, p, i).grow(1.0).min_h(0.0))
 }
 
-fn tab_strip(ui: &mut egui::Ui, app: &AgentApp, actions: &mut Vec<Action>) {
-    ui.horizontal_wrapped(|ui| {
-        for (i, tab) in app.tabs.iter().enumerate() {
-            let active = app.active == Some(i);
-            let fill = if active { theme::BG_ACTIVE } else { theme::BG_CARD };
-            egui::Frame::new()
-                .fill(fill)
-                .corner_radius(egui::CornerRadius::same(6))
-                .inner_margin(egui::Margin::symmetric(8, 3))
-                .show(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        crate::ui::status::tab_badge(ui, app, i);
-                        if ui.selectable_label(active, tab.title.as_str()).clicked() {
-                            actions.push(Action::Activate(i));
-                        }
-                        if ui.add(egui::Button::new(theme::icon::CLOSE).frame(false)).clicked() {
-                            actions.push(Action::Close(i));
-                        }
-                    });
-                });
-        }
-    });
+/// One chip per open tab: status dot, title, and a close button. The active tab is highlighted.
+fn tab_strip(s: &AgentApp, p: &Palette) -> El {
+    let chips: Vec<El> = s
+        .tabs
+        .iter()
+        .enumerate()
+        .map(|(i, tab)| tab_chip(s, p, i, tab))
+        .collect();
+    row().w_full().gap(6.0).scroll_x().children(chips)
 }
 
-/// Shown when no tab is open: a short hint and the button to start a session.
-fn empty_state(ui: &mut egui::Ui, app: &AgentApp, actions: &mut Vec<Action>) {
-    ui.vertical_centered(|ui| {
-        ui.add_space(ui.available_height() * 0.3);
-        ui.heading("No session open");
-        ui.label(theme::detail("Pick a session on the left, or start a new one."));
-        ui.add_space(12.0);
-        let label = format!("{} New {} session", theme::icon::NEW_SESSION, app.agent.label());
-        if ui.add(theme::primary_button(label)).clicked() {
-            actions.push(Action::New);
-        }
-    });
-}
-
-fn terminal(ui: &mut egui::Ui, slot: Option<&mut Slot>, index: usize, actions: &mut Vec<Action>) {
-    match slot {
-        Some(Slot::Live(term)) if term.exited() => {
-            ui.label("The agent has exited.");
-            if ui.add(theme::primary_button(format!("{} Restart", theme::icon::RESTART))).clicked() {
-                actions.push(Action::Restart(index));
-            }
-        }
-        Some(Slot::Live(term)) => term.show(ui),
-        Some(Slot::Failed(msg)) => {
-            ui.colored_label(theme::DANGER, msg.as_str());
-            if ui.add(theme::primary_button(format!("{} Retry", theme::icon::RESTART))).clicked() {
-                actions.push(Action::Restart(index));
-            }
-        }
-        Some(Slot::Idle) | None => {
-            ui.weak("Starting…");
-        }
+fn tab_chip(s: &AgentApp, p: &Palette, index: usize, tab: &Tab) -> El {
+    let active = s.active == Some(index);
+    let mut chip = row()
+        .h(28.0)
+        .px(8.0)
+        .gap(6.0)
+        .center_y()
+        .radius(RADIUS_SM)
+        .fill(if active { p.accent_soft } else { p.control })
+        .border(1.0, if active { p.accent.alpha(0.35) } else { p.border_subtle })
+        .focusable(true)
+        .role("tab")
+        .on_press(press(Action::Activate(index)));
+    if let Some(dot) = status::tab_badge(s, p, index) {
+        chip = chip.child(dot);
     }
+    chip.child(
+        text(tab.title.as_str())
+            .font(LABEL)
+            .color(if active { p.text } else { p.text_secondary }),
+    )
+    .child(theme::icon_button(p, theme::icon::CLOSE).on_press(press(Action::Close(index))))
+}
+
+/// What the terminal area shows: the agent, or a message with the action that fixes it.
+fn host(s: &AgentApp, p: &Palette, index: usize) -> El {
+    match s.slots.get(index) {
+        Some(Slot::Live(term)) if term.exited() => message(
+            "The agent has exited.",
+            p.text_secondary,
+            Some(theme::primary(p, "Restart").on_press(press(Action::Restart(index)))),
+        ),
+        Some(Slot::Live(term)) => terminal_view::view(p, term),
+        Some(Slot::Failed(msg)) => message(
+            msg.as_str(),
+            p.danger,
+            Some(theme::primary(p, "Retry").on_press(press(Action::Restart(index)))),
+        ),
+        Some(Slot::Idle) | None => message("Starting…", p.text_tertiary, None),
+    }
+}
+
+fn message(body: &str, color: Color, action: Option<El>) -> El {
+    let mut out = col()
+        .w_full()
+        .h_full()
+        .center()
+        .gap(12.0)
+        .child(text(body).font(BODY_STRONG).color(color).wrap());
+    if let Some(action) = action {
+        out = out.child(action);
+    }
+    out
+}
+
+/// Shown when no session is open: a short hint and the button to start one.
+fn empty_state(s: &AgentApp, p: &Palette) -> El {
+    col()
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .center()
+        .gap(10.0)
+        .child(text("No session open").font(TITLE).color(p.text))
+        .child(theme::detail(p, "Pick a session on the left, or start a new one."))
+        .child(
+            theme::primary(p, format!("New {} session", s.agent.label()))
+                .on_press(press(Action::New)),
+        )
 }
