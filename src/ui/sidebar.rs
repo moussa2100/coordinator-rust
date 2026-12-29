@@ -3,6 +3,7 @@
 
 use crate::app::{Action, AgentApp, TaskRow};
 use crate::db::TaskSession;
+use crate::hooks::RunState;
 use crate::sessions::{Agent, SessionInfo};
 use crate::tab::Tab;
 use crate::ui::theme::{self, icon, Palette, BODY, BODY_STRONG, CONTROL_H, LABEL, NAV_H, RADIUS_MD, TITLE};
@@ -22,6 +23,7 @@ pub fn view(s: &AgentApp, p: &Palette) -> El {
         .padding(12.0)
         .gap(10.0)
         .child(brand(p))
+        .children(attention(s, p))
         .child(nav(s, p))
         .child(agent_chips(s, p))
         .child(task_picker(s, p))
@@ -44,6 +46,64 @@ fn brand(p: &Palette) -> El {
                 .child(text("F").font(BODY_STRONG).color(Color::WHITE)),
         )
         .child(text("Fleet").font(TITLE).color(p.text))
+}
+
+/// The "Needs you" section above the navigation: open tabs whose run waits for an answer, or
+/// whose finished run nobody has looked at yet. Hidden when no tab needs the user.
+fn attention(s: &AgentApp, p: &Palette) -> Option<El> {
+    let rows: Vec<El> = s
+        .tabs
+        .iter()
+        .enumerate()
+        .filter(|(_, tab)| {
+            matches!(s.run_states.get(&tab.key), Some(RunState::Waiting)) || s.unseen.contains(&tab.key)
+        })
+        .map(|(index, tab)| attention_row(s, p, index, tab))
+        .collect();
+    if rows.is_empty() {
+        return None;
+    }
+    let header = theme::caption(p, &format!("Needs you · {}", rows.len()));
+    Some(
+        col()
+            .w_full()
+            .gap(6.0)
+            .child(header)
+            .child(
+                col()
+                    .w_full()
+                    .gap(2.0)
+                    .max_h(220.0)
+                    .scroll(ScrollSpec::default())
+                    .children(rows),
+            ),
+    )
+}
+
+/// One row of the "Needs you" section: the run's status dot and the tab's title. A click opens the tab.
+fn attention_row(s: &AgentApp, p: &Palette, index: usize, tab: &Tab) -> El {
+    let mut head = row()
+        .w_full()
+        .h(NAV_H)
+        .px(8.0)
+        .gap(8.0)
+        .center_y()
+        .radius(RADIUS_MD)
+        .hover_fill(p.control)
+        .focusable(true)
+        .role("button")
+        .on_press(press(Action::Activate(index)));
+    if let Some(dot) = status::tab_badge(s, p, index) {
+        head = head.child(dot);
+    }
+    head.child(
+        el().grow(1.0).min_w(0.0).child(
+            text(tab.title.as_str())
+                .font(BODY)
+                .color(p.text)
+                .truncate(),
+        ),
+    )
 }
 
 fn nav(s: &AgentApp, p: &Palette) -> El {

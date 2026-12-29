@@ -2,6 +2,7 @@
 
 pub mod board;
 pub mod central;
+pub mod palette;
 pub mod project_window;
 pub mod search;
 pub mod sidebar;
@@ -13,7 +14,7 @@ pub mod theme;
 pub mod toolbar;
 
 use crate::app::{Action, AgentApp};
-use rune::{col, el, row, text, Cx, El, Tx};
+use rune::{col, el, row, text, Cx, El, KeyEvent, Tx};
 use theme::{Palette, GUTTER, LABEL, RADIUS_LG, STATUSBAR_H};
 
 /// Builds the whole window from the app state.
@@ -27,6 +28,9 @@ pub fn view(s: &AgentApp, _cx: &mut Cx<AgentApp>) -> El {
         .padding(GUTTER)
         .gap(GUTTER)
         .on_paste(|s: &mut AgentApp, text: &str, _tx: &mut Tx| s.paste_into_terminal(text))
+        .on_key_preview(|s: &mut AgentApp, ev: &KeyEvent, tx: &mut Tx| {
+            palette::handle_key(s, ev, tx)
+        })
         .child(
             row()
                 .w_full()
@@ -45,6 +49,11 @@ pub fn view(s: &AgentApp, _cx: &mut Cx<AgentApp>) -> El {
     if s.task_detail.is_some() {
         root = root.child(overlay(&p, task_detail::panel(s, &p), |s: &mut AgentApp| {
             s.apply(Action::CloseTaskDetail)
+        }));
+    }
+    if s.palette_open {
+        root = root.child(overlay(&p, palette::panel(s, &p), |s: &mut AgentApp| {
+            s.apply(Action::PaletteClose)
         }));
     }
     root

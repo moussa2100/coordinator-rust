@@ -9,8 +9,10 @@ mod tasks;
 
 pub use action::Action;
 pub use tasks::{TaskDraft, TaskRow};
+use tasks::PendingUndo;
 
-use crate::db::{Database, Project};
+use crate::db::{Database, Project, PromptTemplate};
+use crate::usage::UsageCache;
 use crate::hooks::RunState;
 use crate::paths::{app_dir, db_path, home_string, store_path};
 use crate::search::SearchState;
@@ -20,7 +22,7 @@ use crate::tab::{Slot, Tab};
 use crate::terminal::EmbeddedTerminal;
 use crate::ui::terminal_view::{cell_w, CELL_H};
 use rune::{KeyEvent, TextEdit, Tx};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
@@ -87,6 +89,24 @@ pub struct AgentApp {
     pub(crate) focus_pending: bool,
     /// Width and height in points of the terminal area, from its last layout.
     pub(crate) term_area: (f32, f32),
+    /// Run keys whose agent finished while its tab was not open. Cleared when the tab is opened.
+    pub(crate) unseen: HashSet<String>,
+    /// Context window use in percent, per run key, from the run's statusline. Missing when unknown.
+    pub(crate) run_context: HashMap<String, u8>,
+    /// The last task change the undo bar can reverse, if any.
+    pub(crate) pending_undo: Option<PendingUndo>,
+    /// Text in the board search box.
+    pub(crate) board_search: TextEdit,
+    /// Whether the command palette is open.
+    pub(crate) palette_open: bool,
+    /// Text typed into the command palette.
+    pub(crate) palette_query: TextEdit,
+    /// The row highlighted in the command palette.
+    pub(crate) palette_index: usize,
+    /// Saved prompt templates for task briefs. Re-read with the tasks.
+    pub(crate) prompt_templates: Vec<PromptTemplate>,
+    /// Token totals of transcripts, read in the background.
+    pub(crate) usage: UsageCache,
 }
 
 impl AgentApp {
@@ -161,6 +181,15 @@ impl AgentApp {
             last_db_check: Instant::now(),
             focus_pending: true,
             term_area: (0.0, 0.0),
+            unseen: HashSet::new(),
+            run_context: HashMap::new(),
+            pending_undo: None,
+            board_search: TextEdit::new(""),
+            palette_open: false,
+            palette_query: TextEdit::new(""),
+            palette_index: 0,
+            prompt_templates: Vec::new(),
+            usage: UsageCache::default(),
         };
         app.refresh();
         app.reload_tasks();
@@ -212,7 +241,7 @@ impl AgentApp {
 
     /// Whether a dialog is over the window. Typed text and paste then go to the dialog, not the terminal.
     pub(crate) fn overlay_open(&self) -> bool {
-        self.show_projects || self.task_detail.is_some()
+        self.show_projects || self.task_detail.is_some() || self.palette_open
     }
 
     /// The open tab's terminal, when its agent is running.
@@ -312,6 +341,8 @@ impl AgentApp {
         changed |= self.link_pending_sessions();
         changed |= self.poll_run_states();
         changed |= self.check_db_changes();
+        changed |= self.tick_undo();
+        changed |= self.poll_usage();
         let searching = self.search.running;
         self.poll_search();
         changed |= searching;
@@ -335,6 +366,7 @@ impl AgentApp {
         self.last_db_check = Instant::now();
         self.reload_tasks();
         self.poll_launch_requests();
+        self.prompt_templates = self.db.prompt_templates().unwrap_or_default();
         true
     }
 }

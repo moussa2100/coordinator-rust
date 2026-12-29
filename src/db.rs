@@ -113,6 +113,14 @@ pub struct TaskSession {
     pub cwd: String,
 }
 
+/// A brief the user saved to reuse. Applying it copies its body into a task's brief.
+#[derive(Clone, Debug)]
+pub struct PromptTemplate {
+    pub id: i64,
+    pub name: String,
+    pub body: String,
+}
+
 /// A session the command line asked for under a task. The app takes it and opens the tab.
 #[derive(Clone, Debug, PartialEq)]
 pub struct LaunchRequest {
@@ -165,7 +173,7 @@ const SCHEMA: &str = "
 
 /// Schema changes after the first release, in order. Each runs once, in its own transaction.
 /// `PRAGMA user_version` records how many have run, so an ALTER is never repeated.
-const MIGRATIONS: [&str; 2] = ["
+const MIGRATIONS: [&str; 3] = ["
     ALTER TABLE tasks ADD COLUMN description TEXT NOT NULL DEFAULT '';
     ALTER TABLE tasks ADD COLUMN prompt TEXT NOT NULL DEFAULT '';
     ALTER TABLE tasks ADD COLUMN jira_ticket TEXT NOT NULL DEFAULT '';
@@ -193,6 +201,14 @@ const MIGRATIONS: [&str; 2] = ["
         task_id INTEGER NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
         agent TEXT NOT NULL,
         cwd TEXT NOT NULL
+    );
+",
+    "
+    -- Brief texts the user saved to reuse. Applying one copies its body into a task's brief.
+    CREATE TABLE IF NOT EXISTS prompt_templates (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        name TEXT NOT NULL,
+        body TEXT NOT NULL
     );
 "];
 
@@ -575,6 +591,37 @@ impl Database {
             ))
         })?;
         rows.collect()
+    }
+
+    /// Every saved prompt template, oldest first.
+    pub fn prompt_templates(&self) -> rusqlite::Result<Vec<PromptTemplate>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT id, name, body FROM prompt_templates ORDER BY id")?;
+        let rows = stmt.query_map([], |r| {
+            Ok(PromptTemplate {
+                id: r.get(0)?,
+                name: r.get(1)?,
+                body: r.get(2)?,
+            })
+        })?;
+        rows.collect()
+    }
+
+    /// Saves a new prompt template.
+    pub fn add_prompt_template(&self, name: &str, body: &str) -> rusqlite::Result<()> {
+        self.conn.execute(
+            "INSERT INTO prompt_templates (name, body) VALUES (?1, ?2)",
+            params![name, body],
+        )?;
+        Ok(())
+    }
+
+    /// Deletes a prompt template. Tasks are not changed.
+    pub fn delete_prompt_template(&self, id: i64) -> rusqlite::Result<()> {
+        self.conn
+            .execute("DELETE FROM prompt_templates WHERE id = ?1", params![id])?;
+        Ok(())
     }
 }
 

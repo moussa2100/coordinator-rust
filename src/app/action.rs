@@ -55,6 +55,24 @@ pub enum Action {
     /// Searches the agent's past sessions for this text.
     SearchStart(String),
     SearchClear,
+    /// Sends Esc to the agent in this tab. Declines a permission prompt or stops the current step.
+    TabEscape(usize),
+    /// Sends Ctrl+C to the agent in this tab, which interrupts its turn.
+    TabInterrupt(usize),
+    /// Reverses the last task delete or move while its undo bar shows.
+    UndoPending,
+    /// Clears the board search box.
+    BoardSearchClear,
+    /// Closes the command palette.
+    PaletteClose,
+    /// Runs the palette entry at this index of the current list.
+    PalettePick(usize),
+    /// Fills the task editor's brief from the template with this id.
+    ApplyTemplate(i64),
+    /// Saves the task editor's brief as a new template.
+    SaveTemplate,
+    /// Deletes the template with this id.
+    DeleteTemplate(i64),
 }
 
 impl AgentApp {
@@ -118,6 +136,15 @@ impl AgentApp {
                 self.search_text.clear();
                 self.clear_search();
             }
+            Action::TabEscape(i) => self.tab_escape(i),
+            Action::TabInterrupt(i) => self.tab_interrupt(i),
+            Action::UndoPending => self.undo_pending(),
+            Action::BoardSearchClear => self.board_search.clear(),
+            Action::PaletteClose => self.palette_open = false,
+            Action::PalettePick(i) => self.palette_pick(i),
+            Action::ApplyTemplate(id) => self.apply_template(id),
+            Action::SaveTemplate => self.save_template(),
+            Action::DeleteTemplate(id) => self.delete_template(id),
         }
     }
 }

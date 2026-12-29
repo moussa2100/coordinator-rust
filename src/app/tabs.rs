@@ -44,6 +44,7 @@ impl AgentApp {
             }
         };
         self.active = Some(index);
+        self.mark_tab_seen(index);
         self.show_board = false;
         self.focus_pending = true;
         self.persist();
@@ -51,6 +52,7 @@ impl AgentApp {
 
     pub(crate) fn activate_tab(&mut self, index: usize) {
         self.active = Some(index);
+        self.mark_tab_seen(index);
         self.show_board = false;
         self.focus_pending = true;
         self.persist();
@@ -68,6 +70,23 @@ impl AgentApp {
         };
         let tab = Tab::resume(s.agent, &s.id, cwd, &s.name);
         self.open_tab(tab);
+    }
+
+    /// Sends Esc to the tab's agent. It may stop the current turn.
+    pub(crate) fn tab_escape(&mut self, index: usize) {
+        self.send_byte(index, 0x1b);
+    }
+
+    /// Sends Ctrl+C to the tab's agent, which interrupts the current turn.
+    pub(crate) fn tab_interrupt(&mut self, index: usize) {
+        self.send_byte(index, 0x03);
+    }
+
+    /// Writes one control byte to the tab's live agent. Tabs that are not live are left alone.
+    fn send_byte(&self, index: usize, byte: u8) {
+        if let Some(Slot::Live(term)) = self.slots.get(index) {
+            term.send(vec![byte]);
+        }
     }
 
     pub(crate) fn restart_tab(&mut self, index: usize) {
@@ -97,6 +116,9 @@ impl AgentApp {
                 }
             })
         };
+        if let Some(a) = self.active {
+            self.mark_tab_seen(a);
+        }
         self.persist();
     }
 
