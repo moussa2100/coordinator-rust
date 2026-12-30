@@ -2,25 +2,31 @@
 
 mod action;
 mod launch;
+mod page;
 mod projects;
 mod runs;
+mod sessions_load;
 mod tabs;
 mod tasks;
 
 pub use action::Action;
+pub use page::Page;
 pub use tasks::{TaskDraft, TaskRow};
+use tasks::PendingUndo;
+use sessions_load::SessionLoad;
 
-use crate::db::{Database, Project};
+use crate::db::{Database, Project, ProjectSummary, PromptTemplate};
+use crate::usage::UsageCache;
 use crate::hooks::RunState;
 use crate::paths::{app_dir, db_path, home_string, store_path};
 use crate::search::SearchState;
-use crate::sessions::{self, Agent, SessionInfo};
+use crate::sessions::{Agent, SessionInfo};
 use crate::store;
 use crate::tab::{Slot, Tab};
 use crate::terminal::EmbeddedTerminal;
 use crate::ui::terminal_view::{cell_w, CELL_H};
 use rune::{KeyEvent, TextEdit, Tx};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
@@ -53,13 +59,16 @@ pub struct AgentApp {
     pub(crate) projects: Vec<Project>,
     /// The project opened last. None means the home folder.
     pub(crate) active_project: Option<Project>,
-    pub(crate) show_projects: bool,
+    /// Archived projects, shown under their own caption on the Projects page.
+    pub(crate) archived_projects: Vec<Project>,
+    /// Counts per project for the Projects page. Re-read when that page is shown.
+    pub(crate) project_stats: HashMap<i64, ProjectSummary>,
     pub(crate) new_project_name: TextEdit,
     pub(crate) new_project_path: TextEdit,
     pub(crate) project_error: Option<String>,
     pub(crate) task_rows: Vec<TaskRow>,
-    /// True while the board fills the content area, instead of the open terminal.
-    pub(crate) show_board: bool,
+    /// The page that fills the content area.
+    pub(crate) page: Page,
     /// The task whose editor is open. Its edits stay here until Save.
     pub(crate) task_detail: Option<TaskDraft>,
     /// Tags used by any task, for the tag autocomplete.
@@ -87,6 +96,32 @@ pub struct AgentApp {
     pub(crate) focus_pending: bool,
     /// Width and height in points of the terminal area, from its last layout.
     pub(crate) term_area: (f32, f32),
+    /// Run keys whose agent finished while its tab was not open. Cleared when the tab is opened.
+    pub(crate) unseen: HashSet<String>,
+    /// Context window use in percent, per run key, from the run's statusline. Missing when unknown.
+    pub(crate) run_context: HashMap<String, u8>,
+    /// The last task change the undo bar can reverse, if any.
+    pub(crate) pending_undo: Option<PendingUndo>,
+    /// The tab whose running agent is waiting for the user to confirm its close.
+    pub(crate) pending_close: Option<usize>,
+    /// Text in the board search box.
+    pub(crate) board_search: TextEdit,
+    /// Whether the command palette is open.
+    pub(crate) palette_open: bool,
+    /// Text typed into the command palette.
+    pub(crate) palette_query: TextEdit,
+    /// The row highlighted in the command palette.
+    pub(crate) palette_index: usize,
+    /// Saved prompt templates for task briefs. Re-read with the tasks.
+    pub(crate) prompt_templates: Vec<PromptTemplate>,
+    /// Token totals of transcripts, read in the background.
+    pub(crate) usage: UsageCache,
+    /// Width of the sidebar in points. The drag handle beside it changes this.
+    pub(crate) sidebar_width: f32,
+    /// True when the sidebar is collapsed to its icon rail.
+    pub(crate) sidebar_collapsed: bool,
+    /// The session list being read in the background, if a read is running.
+    pub(crate) session_load: Option<SessionLoad>,
 }
 
 impl AgentApp {
@@ -113,6 +148,8 @@ impl AgentApp {
             ),
         };
         let projects = db.projects().unwrap_or_default();
+        let archived_projects = db.archived_projects().unwrap_or_default();
+        let project_stats = db.project_summaries().unwrap_or_default();
         let last_id = db.last_project_id().ok().flatten();
         let active_project = last_id.and_then(|id| projects.iter().find(|p| p.id == id).cloned());
         let new_cwd = active_project
@@ -139,13 +176,14 @@ impl AgentApp {
             tabs_path,
             db,
             projects,
+            archived_projects,
             active_project,
-            show_projects: false,
+            project_stats,
             new_project_name: TextEdit::new(""),
             new_project_path: TextEdit::new(""),
             project_error: None,
             task_rows: Vec::new(),
-            show_board: false,
+            page: Page::Sessions,
             task_detail: None,
             known_tags: Vec::new(),
             tag_filter: None,
@@ -161,6 +199,19 @@ impl AgentApp {
             last_db_check: Instant::now(),
             focus_pending: true,
             term_area: (0.0, 0.0),
+            unseen: HashSet::new(),
+            run_context: HashMap::new(),
+            pending_undo: None,
+            pending_close: None,
+            board_search: TextEdit::new(""),
+            palette_open: false,
+            palette_query: TextEdit::new(""),
+            palette_index: 0,
+            prompt_templates: Vec::new(),
+            usage: UsageCache::default(),
+            sidebar_width: crate::ui::theme::SIDEBAR_W,
+            sidebar_collapsed: false,
+            session_load: None,
         };
         app.refresh();
         app.reload_tasks();
@@ -168,18 +219,6 @@ impl AgentApp {
             app.persist();
         }
         app
-    }
-
-    /// Reloads the session list for the agent and folder currently selected. Fleet names replace transcript names.
-    pub(crate) fn refresh(&mut self) {
-        let mut sessions = sessions::list_sessions(self.agent, &self.new_cwd);
-        let names = self.db.session_names().unwrap_or_default();
-        for s in &mut sessions {
-            if let Some(name) = names.get(&(s.agent.key().to_string(), s.id.clone())) {
-                s.name = name.clone();
-            }
-        }
-        self.sessions = sessions;
     }
 
     /// Saves a Fleet name for a session. The transcript file is not changed.
@@ -212,7 +251,7 @@ impl AgentApp {
 
     /// Whether a dialog is over the window. Typed text and paste then go to the dialog, not the terminal.
     pub(crate) fn overlay_open(&self) -> bool {
-        self.show_projects || self.task_detail.is_some()
+        self.task_detail.is_some() || self.palette_open || self.pending_close.is_some()
     }
 
     /// The open tab's terminal, when its agent is running.
@@ -312,6 +351,9 @@ impl AgentApp {
         changed |= self.link_pending_sessions();
         changed |= self.poll_run_states();
         changed |= self.check_db_changes();
+        changed |= self.tick_undo();
+        changed |= self.poll_usage();
+        changed |= self.poll_sessions();
         let searching = self.search.running;
         self.poll_search();
         changed |= searching;
@@ -334,7 +376,11 @@ impl AgentApp {
         }
         self.last_db_check = Instant::now();
         self.reload_tasks();
+        if self.page == Page::Projects {
+            self.reload_project_stats();
+        }
         self.poll_launch_requests();
+        self.prompt_templates = self.db.prompt_templates().unwrap_or_default();
         true
     }
 }

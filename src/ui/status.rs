@@ -4,7 +4,7 @@ use crate::app::AgentApp;
 use crate::hooks::RunState;
 use crate::sessions::SessionInfo;
 use crate::ui::theme::{self, Palette, LABEL};
-use rune::{row, text, Color, El};
+use rune::{el, row, text, Color, El};
 
 /// The colour for a run state. Working is the accent, waiting needs the user, done is green.
 fn state_color(p: &Palette, state: RunState) -> Color {
@@ -21,6 +21,11 @@ pub fn tab_badge(s: &AgentApp, p: &Palette, index: usize) -> Option<El> {
     s.run_states
         .get(&tab.key)
         .map(|state| theme::dot(state_color(p, *state)))
+}
+
+/// A hollow accent ring for a tab whose agent finished while the tab was not open.
+pub fn unseen_ring(p: &Palette) -> El {
+    el().size(8.0, 8.0).radius(4.0).border(1.5, p.accent)
 }
 
 /// The status dot for a session row, when one of the open tabs runs that session.

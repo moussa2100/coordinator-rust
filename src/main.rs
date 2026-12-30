@@ -10,6 +10,7 @@ mod db;
 mod folder_dialog;
 mod hooks;
 mod host;
+mod notify;
 mod paths;
 mod path_env;
 mod search;
@@ -18,6 +19,7 @@ mod store;
 mod tab;
 mod terminal;
 mod ui;
+mod usage;
 
 use app::AgentApp;
 use rune::AppSpec;
@@ -31,6 +33,7 @@ fn main() {
     let args: Vec<String> = std::env::args().collect();
     match args.get(1).map(String::as_str) {
         Some("--hook") => std::process::exit(hooks::run_hook()),
+        Some("--statusline") => std::process::exit(hooks::run_statusline()),
         Some("--host") => std::process::exit(host::run_host(args.get(2).map_or("", String::as_str))),
         _ => {}
     }
@@ -41,7 +44,6 @@ fn main() {
     rune::set_app_icon(APP_ICON).expect("assets/fleet-icon.png is a valid image");
 
     let spec = AppSpec {
-        fonts: &[ui::theme::ICON_FONT],
         poll: Some(app::poll),
         ..AppSpec::new("Fleet", (1280.0, 760.0), AgentApp::new, ui::view)
     };

@@ -5,6 +5,26 @@ use crate::db::{Status, Task, TaskSession, TaskText};
 use crate::sessions::Agent;
 use crate::ui::tag_field;
 use rune::TextEdit;
+use std::time::{Duration, Instant};
+
+/// How long the undo bar offers to reverse a task delete or move.
+const UNDO_WINDOW: Duration = Duration::from_secs(5);
+
+/// The last task change the undo bar can reverse. A delete reaches the database only when its window ends.
+pub(crate) enum PendingUndo {
+    /// The task is hidden from the board until the window ends, then it is deleted.
+    Delete { task_id: i64, title: String, start: Instant },
+    /// The task already has its new status. Undo moves it back to `from`.
+    Move { task_id: i64, from: Status, to: Status, start: Instant },
+}
+
+impl PendingUndo {
+    fn start(&self) -> Instant {
+        match self {
+            PendingUndo::Delete { start, .. } | PendingUndo::Move { start, .. } => *start,
+        }
+    }
+}
 
 /// A task with the sessions linked to it, cached so the views do not query the database every frame.
 pub struct TaskRow {
@@ -224,18 +244,37 @@ impl AgentApp {
         }
     }
 
+    /// Moves the task to `status`. A move that changes the column can be undone for a few seconds.
     pub(crate) fn set_status(&mut self, task_id: i64, status: Status) {
+        self.commit_pending();
+        let from = self.task_rows.iter().find(|r| r.task.id == task_id).map(|r| r.task.status);
         let result = self.db.set_status(task_id, status);
+        if result.is_ok() {
+            if let Some(from) = from.filter(|from| *from != status) {
+                self.pending_undo = Some(PendingUndo::Move {
+                    task_id,
+                    from,
+                    to: status,
+                    start: Instant::now(),
+                });
+            }
+        }
         self.finish_task_write(result, "update task");
     }
 
-    /// Deletes the task and its links. The sessions themselves are not deleted.
+    /// Hides the task and deletes it when the undo window ends. Its editor closes now. Its sessions are not deleted.
     pub(crate) fn delete_task(&mut self, task_id: i64) {
+        self.commit_pending();
         if self.task_detail.as_ref().is_some_and(|d| d.task_id == Some(task_id)) {
             self.task_detail = None;
         }
-        let result = self.db.delete_task(task_id);
-        self.finish_task_write(result, "delete task");
+        let title = self
+            .task_rows
+            .iter()
+            .find(|r| r.task.id == task_id)
+            .map(|r| r.task.title.clone())
+            .unwrap_or_default();
+        self.pending_undo = Some(PendingUndo::Delete { task_id, title, start: Instant::now() });
     }
 
     pub(crate) fn unlink_session(&mut self, task_id: i64, agent: Agent, session_id: &str) {
@@ -264,6 +303,53 @@ impl AgentApp {
         };
         if index < draft.repos.len() {
             draft.repos.remove(index);
+        }
+    }
+
+    /// The task whose delete is waiting for its undo window to end. The board hides it until then.
+    pub(crate) fn pending_delete_id(&self) -> Option<i64> {
+        match &self.pending_undo {
+            Some(PendingUndo::Delete { task_id, .. }) => Some(*task_id),
+            _ => None,
+        }
+    }
+
+    /// The undo bar's text, or None when no change can be undone.
+    pub(crate) fn undo_text(&self) -> Option<String> {
+        match self.pending_undo.as_ref()? {
+            PendingUndo::Delete { title, .. } => Some(format!("Deleted \"{title}\"")),
+            PendingUndo::Move { to, .. } => Some(format!("Moved to {}", to.label())),
+        }
+    }
+
+    /// Reverses the pending change. A move goes back to its old column. A delete is only cancelled, so the task stays.
+    pub(crate) fn undo_pending(&mut self) {
+        match self.pending_undo.take() {
+            Some(PendingUndo::Move { task_id, from, .. }) => {
+                let result = self.db.set_status(task_id, from);
+                self.finish_task_write(result, "undo move");
+            }
+            Some(PendingUndo::Delete { .. }) | None => {}
+        }
+    }
+
+    /// Ends the undo window once it has run out. Returns true when the undo bar changed.
+    pub(crate) fn tick_undo(&mut self) -> bool {
+        let expired = self
+            .pending_undo
+            .as_ref()
+            .is_some_and(|p| p.start().elapsed() >= UNDO_WINDOW);
+        if expired {
+            self.commit_pending();
+        }
+        expired
+    }
+
+    /// Makes the pending change final. A pending delete is written to the database here.
+    fn commit_pending(&mut self) {
+        if let Some(PendingUndo::Delete { task_id, .. }) = self.pending_undo.take() {
+            let result = self.db.delete_task(task_id);
+            self.finish_task_write(result, "delete task");
         }
     }
 

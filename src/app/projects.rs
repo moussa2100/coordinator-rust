@@ -1,12 +1,20 @@
 //! Projects: saved folders, and the one open at a time that sets the working folder.
 
-use super::AgentApp;
+use super::{AgentApp, Page};
 use crate::paths::home_string;
 use std::path::Path;
 
 impl AgentApp {
+    /// Re-reads the project list and the counts shown on the Projects page.
     pub(crate) fn reload_projects(&mut self) {
         self.projects = self.db.projects().unwrap_or_default();
+        self.archived_projects = self.db.archived_projects().unwrap_or_default();
+        self.reload_project_stats();
+    }
+
+    /// Re-reads the task and session counts of every project.
+    pub(crate) fn reload_project_stats(&mut self) {
+        self.project_stats = self.db.project_summaries().unwrap_or_default();
     }
 
     /// Label for the current folder: the open project, or the home folder when none is open.
@@ -17,13 +25,15 @@ impl AgentApp {
         }
     }
 
-    pub(crate) fn show_projects_window(&mut self) {
-        self.show_projects = true;
+    /// Opens the Projects page with the current list and counts.
+    pub(crate) fn show_projects_page(&mut self) {
+        self.page = Page::Projects;
         self.project_error = None;
+        self.reload_projects();
     }
 
     /// Makes a project the open one. Its folder becomes the default for new sessions,
-    /// and the choice is saved so the next launch opens it.
+    /// and the choice is saved so the next launch opens it. The project's board opens.
     pub(crate) fn open_project(&mut self, index: usize) {
         let Some(project) = self.projects.get(index).cloned() else {
             return;
@@ -34,7 +44,7 @@ impl AgentApp {
         };
         self.new_cwd = project.path.clone();
         self.active_project = Some(project);
-        self.show_projects = false;
+        self.page = Page::Board;
         self.reload_tasks();
         self.refresh();
     }
@@ -82,6 +92,31 @@ impl AgentApp {
                 self.status = format!("Removed project {}.", project.name);
             }
             Err(e) => self.project_error = Some(format!("Could not remove project: {e}")),
+        }
+    }
+
+    /// Pins a project, or unpins it when it is already pinned. Then re-reads the list.
+    pub(crate) fn toggle_pin(&mut self, id: i64) {
+        let pinned = self.projects.iter().any(|p| p.id == id && p.pinned);
+        match self.db.set_project_pinned(id, !pinned) {
+            Ok(()) => self.reload_projects(),
+            Err(e) => self.project_error = Some(format!("Could not pin project: {e}")),
+        }
+    }
+
+    /// Archives a project, or restores it when `archived` is false. Archiving the open project closes it, like removing it.
+    pub(crate) fn set_project_archived(&mut self, id: i64, archived: bool) {
+        match self.db.set_project_archived(id, archived) {
+            Ok(()) => {
+                self.reload_projects();
+                if archived && self.active_project.as_ref().is_some_and(|a| a.id == id) {
+                    self.active_project = None;
+                    self.new_cwd = home_string();
+                    self.refresh();
+                }
+                self.reload_tasks();
+            }
+            Err(e) => self.project_error = Some(format!("Could not update project: {e}")),
         }
     }
 

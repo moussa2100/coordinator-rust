@@ -9,6 +9,37 @@ pub struct Project {
     pub id: i64,
     pub name: String,
     pub path: String,
+    /// Pinned projects are listed first.
+    pub pinned: bool,
+    /// Archived projects leave the main list but keep their tasks.
+    pub archived: bool,
+}
+
+/// Counts for one project: its tasks by status, and the sessions linked to them.
+/// Built by `Database::project_summaries`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ProjectSummary {
+    /// Task counts, in the order of `Status::ALL`.
+    tasks: [usize; 5],
+    /// Sessions linked to the project's tasks. A session linked to two tasks counts once.
+    pub sessions: usize,
+}
+
+impl ProjectSummary {
+    /// The position of a status in `tasks`.
+    fn slot(status: Status) -> usize {
+        Status::ALL.iter().position(|s| *s == status).unwrap_or(0)
+    }
+
+    /// How many of the project's tasks have this status.
+    pub fn count(&self, status: Status) -> usize {
+        self.tasks[Self::slot(status)]
+    }
+
+    /// How many tasks the project has, whatever their status.
+    pub fn total(&self) -> usize {
+        self.tasks.iter().sum()
+    }
 }
 
 /// Task status. It changes only when the user moves a task, never from session activity.
@@ -113,6 +144,14 @@ pub struct TaskSession {
     pub cwd: String,
 }
 
+/// A brief the user saved to reuse. Applying it copies its body into a task's brief.
+#[derive(Clone, Debug)]
+pub struct PromptTemplate {
+    pub id: i64,
+    pub name: String,
+    pub body: String,
+}
+
 /// A session the command line asked for under a task. The app takes it and opens the tab.
 #[derive(Clone, Debug, PartialEq)]
 pub struct LaunchRequest {
@@ -165,7 +204,7 @@ const SCHEMA: &str = "
 
 /// Schema changes after the first release, in order. Each runs once, in its own transaction.
 /// `PRAGMA user_version` records how many have run, so an ALTER is never repeated.
-const MIGRATIONS: [&str; 2] = ["
+const MIGRATIONS: [&str; 4] = ["
     ALTER TABLE tasks ADD COLUMN description TEXT NOT NULL DEFAULT '';
     ALTER TABLE tasks ADD COLUMN prompt TEXT NOT NULL DEFAULT '';
     ALTER TABLE tasks ADD COLUMN jira_ticket TEXT NOT NULL DEFAULT '';
@@ -194,6 +233,18 @@ const MIGRATIONS: [&str; 2] = ["
         agent TEXT NOT NULL,
         cwd TEXT NOT NULL
     );
+",
+    "
+    -- Brief texts the user saved to reuse. Applying one copies its body into a task's brief.
+    CREATE TABLE IF NOT EXISTS prompt_templates (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        name TEXT NOT NULL,
+        body TEXT NOT NULL
+    );
+", "
+    -- Pinned projects are listed first. Archived projects leave the main list.
+    ALTER TABLE projects ADD COLUMN pinned INTEGER NOT NULL DEFAULT 0;
+    ALTER TABLE projects ADD COLUMN archived INTEGER NOT NULL DEFAULT 0;
 "];
 
 impl Database {
@@ -209,6 +260,8 @@ impl Database {
     fn init(mut conn: Connection) -> rusqlite::Result<Self> {
         // Off by default in SQLite. Needed so deleting a project removes its tasks.
         conn.execute_batch("PRAGMA foreign_keys = ON;")?;
+        // Write-ahead log: readers do not block the writer, so the app and the command line can share the file.
+        conn.pragma_update(None, "journal_mode", "WAL")?;
         // The app and the command line can write at the same time; wait instead of failing.
         conn.busy_timeout(std::time::Duration::from_secs(5))?;
         conn.execute_batch(SCHEMA)?;
@@ -216,19 +269,45 @@ impl Database {
         Ok(Self { conn })
     }
 
-    /// All projects, sorted by name.
+    /// The projects that are not archived. Pinned ones first, then by name.
     pub fn projects(&self) -> rusqlite::Result<Vec<Project>> {
-        let mut stmt = self
-            .conn
-            .prepare("SELECT id, name, path FROM projects ORDER BY name COLLATE NOCASE, id")?;
-        let rows = stmt.query_map([], |r| {
+        self.list_projects(false)
+    }
+
+    /// The archived projects, pinned first, then by name.
+    pub fn archived_projects(&self) -> rusqlite::Result<Vec<Project>> {
+        self.list_projects(true)
+    }
+
+    /// Reads the projects with this archived flag, in list order.
+    fn list_projects(&self, archived: bool) -> rusqlite::Result<Vec<Project>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, name, path, pinned, archived FROM projects WHERE archived = ?1 ORDER BY pinned DESC, name COLLATE NOCASE, id",
+        )?;
+        let rows = stmt.query_map(params![archived], |r| {
             Ok(Project {
                 id: r.get(0)?,
                 name: r.get(1)?,
                 path: r.get(2)?,
+                pinned: r.get(3)?,
+                archived: r.get(4)?,
             })
         })?;
         rows.collect()
+    }
+
+    /// Pins or unpins a project.
+    pub fn set_project_pinned(&self, id: i64, pinned: bool) -> rusqlite::Result<()> {
+        self.conn
+            .execute("UPDATE projects SET pinned = ?1 WHERE id = ?2", params![pinned, id])?;
+        Ok(())
+    }
+
+    /// Archives a project, or restores it when `archived` is false. Its tasks are kept either way.
+    pub fn set_project_archived(&self, id: i64, archived: bool) -> rusqlite::Result<()> {
+        self.conn
+            .execute("UPDATE projects SET archived = ?1 WHERE id = ?2", params![archived, id])?;
+        Ok(())
     }
 
     pub fn add_project(&self, name: &str, path: &str) -> rusqlite::Result<Project> {
@@ -240,6 +319,8 @@ impl Database {
             id: self.conn.last_insert_rowid(),
             name: name.to_string(),
             path: path.to_string(),
+            pinned: false,
+            archived: false,
         })
     }
 
@@ -275,6 +356,34 @@ impl Database {
             )
             .optional()?;
         Ok(value.and_then(|v| v.parse().ok()))
+    }
+
+    /// Task counts by status and linked session counts, for each project that has either.
+    /// A project with neither is missing from the map.
+    pub fn project_summaries(&self) -> rusqlite::Result<HashMap<i64, ProjectSummary>> {
+        let mut out: HashMap<i64, ProjectSummary> = HashMap::new();
+        let mut stmt = self
+            .conn
+            .prepare("SELECT project_id, status, COUNT(*) FROM tasks GROUP BY project_id, status")?;
+        let rows = stmt.query_map([], |r| {
+            Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, i64>(2)?))
+        })?;
+        for row in rows {
+            let (project_id, status, n) = row?;
+            let slot = ProjectSummary::slot(Status::from_db(&status));
+            out.entry(project_id).or_default().tasks[slot] += n as usize;
+        }
+        let mut stmt = self.conn.prepare(
+            "SELECT t.project_id, COUNT(DISTINCT ts.agent || ':' || ts.session_id)
+             FROM task_sessions ts JOIN tasks t ON t.id = ts.task_id
+             GROUP BY t.project_id",
+        )?;
+        let rows = stmt.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)))?;
+        for row in rows {
+            let (project_id, n) = row?;
+            out.entry(project_id).or_default().sessions = n as usize;
+        }
+        Ok(out)
     }
 
     pub fn tasks(&self, project_id: i64) -> rusqlite::Result<Vec<Task>> {
@@ -575,6 +684,37 @@ impl Database {
             ))
         })?;
         rows.collect()
+    }
+
+    /// Every saved prompt template, oldest first.
+    pub fn prompt_templates(&self) -> rusqlite::Result<Vec<PromptTemplate>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT id, name, body FROM prompt_templates ORDER BY id")?;
+        let rows = stmt.query_map([], |r| {
+            Ok(PromptTemplate {
+                id: r.get(0)?,
+                name: r.get(1)?,
+                body: r.get(2)?,
+            })
+        })?;
+        rows.collect()
+    }
+
+    /// Saves a new prompt template.
+    pub fn add_prompt_template(&self, name: &str, body: &str) -> rusqlite::Result<()> {
+        self.conn.execute(
+            "INSERT INTO prompt_templates (name, body) VALUES (?1, ?2)",
+            params![name, body],
+        )?;
+        Ok(())
+    }
+
+    /// Deletes a prompt template. Tasks are not changed.
+    pub fn delete_prompt_template(&self, id: i64) -> rusqlite::Result<()> {
+        self.conn
+            .execute("DELETE FROM prompt_templates WHERE id = ?1", params![id])?;
+        Ok(())
     }
 }
 

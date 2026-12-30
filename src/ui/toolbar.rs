@@ -1,12 +1,16 @@
 //! Top toolbar of the main area: the view's title, the open project, and the main actions.
 
-use crate::app::{Action, AgentApp};
+use crate::app::{Action, AgentApp, Page};
 use crate::ui::theme::{self, Palette, LABEL, TITLE, TOOLBAR_H};
 use crate::ui::press;
 use rune::{col, row, text, El};
 
 pub fn view(s: &AgentApp, p: &Palette) -> El {
-    let title = if s.show_board { "Board" } else { "Sessions" };
+    let title = match s.page {
+        Page::Sessions => "Sessions",
+        Page::Board => "Board",
+        Page::Projects => "Projects",
+    };
     row()
         .w_full()
         .h(TOOLBAR_H)
@@ -21,9 +25,8 @@ pub fn view(s: &AgentApp, p: &Palette) -> El {
                 .child(text(title).font(TITLE).color(p.text))
                 .child(text(s.project_label()).font(LABEL).color(p.text_tertiary).truncate()),
         )
-        .child(theme::ghost(p, "Projects").on_press(press(Action::ShowProjects)))
         .child(
-            theme::primary(p, format!("New {} session", s.agent.label()))
+            theme::primary_icon(p, theme::icon::PLUS, &format!("New {} session", s.agent.label()))
                 .on_press(press(Action::New)),
         )
 }

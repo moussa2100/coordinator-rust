@@ -9,6 +9,9 @@ use crate::ui::theme::{self, Palette, BODY, BODY_STRONG, LABEL, RADIUS_XL, TITLE
 use crate::ui::{press, tag_field};
 use rune::{col, el, row, text, text_input, El, ScrollSpec, Tx};
 
+/// The longest template name. The name is the brief's first line with text.
+const MAX_TEMPLATE_NAME_CHARS: usize = 40;
+
 /// The editor panel. The window wraps it in a dialog overlay.
 pub fn panel(s: &AgentApp, p: &Palette) -> El {
     let Some(draft) = s.task_detail.as_ref() else {
@@ -76,6 +79,7 @@ fn body(s: &AgentApp, p: &Palette, draft: &TaskDraft, saved: Option<&TaskRow>) -
     out.push(field(p, "Jira ticket", theme::input_line(p, line(&draft.jira_ticket, "task-jira", "PROJ-123", p, |d| &mut d.jira_ticket)).w_full()));
     out.push(field(p, "Description", theme::input_area(p, area(&draft.description, "task-description", p, |d| &mut d.description))));
     out.push(field(p, "Context brief. Sent to every session started under this task.", theme::input_area(p, area(&draft.brief, "task-brief", p, |d| &mut d.brief))));
+    out.push(templates_row(s, p));
     out.push(folders_field(p, draft));
     out.push(field(p, "Prompt", prompt_field(p, draft)));
     out.push(field(p, "Notes", theme::input_area(p, area(&draft.notes, "task-notes", p, |d| &mut d.notes))));
@@ -124,6 +128,31 @@ fn area(
         .min_h(72.0)
         .color(p.text)
         .on_edit_opt(move |s: &mut AgentApp| s.task_detail.as_mut().map(pick))
+}
+
+/// The saved brief templates: a chip per template to apply it, with a close control to delete it,
+/// and a button that saves the brief as a new template.
+fn templates_row(s: &AgentApp, p: &Palette) -> El {
+    let chips: Vec<El> = s
+        .prompt_templates
+        .iter()
+        .map(|t| {
+            row()
+                .gap(2.0)
+                .center_y()
+                .child(theme::chip(p, t.name.as_str(), false).on_press(press(Action::ApplyTemplate(t.id))))
+                .child(theme::icon_button(p, theme::icon::CLOSE).on_press(press(Action::DeleteTemplate(t.id))))
+        })
+        .collect();
+    col()
+        .w_full()
+        .gap(6.0)
+        .child(row().w_full().gap(4.0).scroll_x().children(chips))
+        .child(
+            row()
+                .w_full()
+                .child(theme::ghost(p, "Save brief as template").on_press(press(Action::SaveTemplate))),
+        )
 }
 
 /// The status choices. A saved task's status is written at once; a new task keeps it until Create.
@@ -242,6 +271,9 @@ fn sessions_section(s: &AgentApp, p: &Palette, r: &TaskRow) -> El {
         .child(el().w_full().h(1.0).fill(p.border_subtle))
         .child(text(format!("Sessions ({})", r.sessions.len())).font(BODY_STRONG).color(p.text))
         .child(agent_chips(p, s.agent));
+    if !r.sessions.is_empty() {
+        out = out.child(theme::detail(p, format!("Tokens for this task: {}", s.usage.task_total(&r.sessions).summary())));
+    }
     out = out.child(
         theme::primary(p, format!("New {} session", s.agent.label()))
             .on_press(press(Action::NewTaskSession(task_id))),
@@ -250,7 +282,7 @@ fn sessions_section(s: &AgentApp, p: &Palette, r: &TaskRow) -> El {
         out = out.child(theme::detail(p, "A new session is starting. It is linked here once its transcript appears."));
     }
     for link in &r.sessions {
-        out = out.child(linked_session(p, link, task_id));
+        out = out.child(linked_session(p, link, task_id, token_text(s, link)));
     }
     out = out.child(attach_list(s, p, task_id));
     out
@@ -265,7 +297,7 @@ fn agent_chips(p: &Palette, current: Agent) -> El {
     row().w_full().gap(4.0).children(chips)
 }
 
-fn linked_session(p: &Palette, link: &crate::db::TaskSession, task_id: i64) -> El {
+fn linked_session(p: &Palette, link: &crate::db::TaskSession, task_id: i64, tokens: String) -> El {
     let agent = Agent::from_key(&link.agent);
     let who = agent.map_or(link.agent.as_str(), |a| a.label());
     let mut actions = row().w_full().gap(6.0).center_y();
@@ -279,7 +311,16 @@ fn linked_session(p: &Palette, link: &crate::db::TaskSession, task_id: i64) -> E
     theme::card(p)
         .child(text(link.title.as_str()).font(BODY_STRONG).color(p.text).truncate())
         .child(theme::detail(p, format!("{who} · {}", link.cwd)).truncate())
+        .child(theme::detail(p, tokens))
         .child(actions)
+}
+
+/// The session's token counts, or "reading..." until its transcript has been read.
+fn token_text(s: &AgentApp, link: &crate::db::TaskSession) -> String {
+    match s.usage.session_totals(&link.agent, &link.session_id) {
+        Some(totals) => totals.summary(),
+        None => "reading...".to_string(),
+    }
 }
 
 /// The sessions of the sidebar's folder, each with an Attach button that links it to the task.
@@ -302,4 +343,57 @@ fn attach_list(s: &AgentApp, p: &Palette, task_id: i64) -> El {
         );
     }
     out
+}
+
+impl AgentApp {
+    /// Copies a saved template into the open task's brief. Does nothing when no task editor is open.
+    pub(crate) fn apply_template(&mut self, id: i64) {
+        let Some(body) = self
+            .prompt_templates
+            .iter()
+            .find(|t| t.id == id)
+            .map(|t| t.body.clone())
+        else {
+            return;
+        };
+        if let Some(draft) = self.task_detail.as_mut() {
+            draft.brief.replace_text(body);
+        }
+    }
+
+    /// Saves the open brief as a new template, named from its first line. A blank brief is refused.
+    pub(crate) fn save_template(&mut self) {
+        let Some(draft) = self.task_detail.as_ref() else {
+            return;
+        };
+        let body = draft.brief.text.clone();
+        let Some(name) = template_name(&body) else {
+            self.task_error = Some("Write a brief before saving a template.".to_string());
+            return;
+        };
+        let result = self.db.add_prompt_template(&name, &body);
+        self.finish_template_write(result, "save template");
+    }
+
+    /// Deletes a saved template.
+    pub(crate) fn delete_template(&mut self, id: i64) {
+        let result = self.db.delete_prompt_template(id);
+        self.finish_template_write(result, "delete template");
+    }
+
+    /// Shows a failed template write in the editor, then re-reads the templates either way.
+    fn finish_template_write(&mut self, result: rusqlite::Result<()>, what: &str) {
+        if let Err(e) = result {
+            self.task_error = Some(format!("Could not {what}: {e}"));
+        }
+        self.prompt_templates = self.db.prompt_templates().unwrap_or_default();
+    }
+}
+
+/// A template's name: the brief's first line with text, trimmed and cut to MAX_TEMPLATE_NAME_CHARS.
+/// None when the brief is blank.
+fn template_name(body: &str) -> Option<String> {
+    let line = body.lines().map(str::trim).find(|line| !line.is_empty())?;
+    let name: String = line.chars().take(MAX_TEMPLATE_NAME_CHARS).collect();
+    Some(name.trim_end().to_string())
 }

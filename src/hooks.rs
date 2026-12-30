@@ -14,15 +14,19 @@ use std::time::{SystemTime, UNIX_EPOCH};
 const BRIEF_FILE: &str = "brief.md";
 const SETTINGS_FILE: &str = "settings.json";
 const STATUS_FILE: &str = "status.json";
+const CONTEXT_FILE: &str = "context.json";
 
 /// Claude Code hook events that Fleet listens to. Each one runs `fleet --hook`.
-const EVENTS: [&str; 6] = [
+const EVENTS: [&str; 9] = [
     "SessionStart",
     "UserPromptSubmit",
     "PreToolUse",
     "PostToolUse",
     "Notification",
+    "PermissionRequest",
     "Stop",
+    "StopFailure",
+    "Interrupt",
 ];
 
 /// Tools that stop and wait for the user's answer.
@@ -49,11 +53,9 @@ pub struct RunSetup {
 pub fn prepare_run(key: &str, agent: Agent, task: Option<&Task>) -> Result<RunSetup, String> {
     let dir = run_dir(key);
     std::fs::create_dir_all(&dir).map_err(|e| format!("Could not create {}: {e}", dir.display()))?;
-    // A status left by an earlier start of this tab must not count as this run's state.
-    match std::fs::remove_file(dir.join(STATUS_FILE)) {
-        Ok(()) => {}
-        Err(e) if e.kind() == ErrorKind::NotFound => {}
-        Err(e) => return Err(format!("Could not clear the run status: {e}")),
+    // A status or context left by an earlier start of this tab must not count as this run's.
+    for file in [STATUS_FILE, CONTEXT_FILE] {
+        remove_stale(&dir.join(file))?;
     }
     let exe = std::env::current_exe()
         .map_err(|e| format!("Could not find the app program: {e}"))?
@@ -78,6 +80,24 @@ pub fn prepare_run(key: &str, agent: Agent, task: Option<&Task>) -> Result<RunSe
 /// Writes a whole text file, naming the file in any error.
 fn write_file(path: &Path, text: &str) -> Result<(), String> {
     std::fs::write(path, text).map_err(|e| format!("Could not write {}: {e}", path.display()))
+}
+
+/// Deletes a file that an earlier start of this tab left behind. A missing file is fine.
+fn remove_stale(path: &Path) -> Result<(), String> {
+    match std::fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(format!("Could not clear {}: {e}", path.display())),
+    }
+}
+
+/// Writes a file in a run folder. A temp file is renamed into place,
+/// so a reader never sees half of the file.
+fn write_atomic(dir: &Path, name: &str, text: &str) -> std::io::Result<()> {
+    // The process id keeps two hook runs from sharing one temp file.
+    let tmp = dir.join(format!("{name}.{}.tmp", std::process::id()));
+    std::fs::write(&tmp, text)?;
+    std::fs::rename(tmp, dir.join(name))
 }
 
 /// What the agent reads at start: how to use Fleet, then the task when there is one.
@@ -108,28 +128,48 @@ fn brief_text(exe: &str, task: Option<&Task>) -> String {
     text
 }
 
-/// Claude Code settings: every hook event runs this program with `--hook`.
+/// Claude Code settings: every hook event runs this program with `--hook`, and the status line
+/// runs it with `--statusline`.
 fn settings_text(exe: &str) -> String {
-    let command = format!("\"{}\" --hook", exe.replace('\\', "/"));
+    let exe = exe.replace('\\', "/");
+    let command = format!("\"{exe}\" --hook");
     let entry = json!([{ "hooks": [{ "type": "command", "command": command }] }]);
     let hooks: serde_json::Map<String, Value> = EVENTS
         .iter()
         .map(|event| (event.to_string(), entry.clone()))
         .collect();
-    json!({ "hooks": hooks }).to_string()
+    let status_line = json!({ "type": "command", "command": format!("\"{exe}\" --statusline") });
+    json!({ "hooks": hooks, "statusLine": status_line }).to_string()
+}
+
+/// The run folder from FLEET_RUN_DIR and the JSON that Claude Code sent on stdin.
+/// None when either is missing or cannot be read.
+fn hook_input() -> Option<(PathBuf, Value)> {
+    let dir = std::env::var_os("FLEET_RUN_DIR").map(PathBuf::from)?;
+    let mut text = String::new();
+    std::io::stdin().read_to_string(&mut text).ok()?;
+    Some((dir, serde_json::from_str(&text).ok()?))
+}
+
+/// Status line entry point, run as `fleet --statusline` by Claude Code. Stores the context
+/// window percent for the run. Prints nothing, so the status line stays empty.
+pub fn run_statusline() -> i32 {
+    let Some((dir, input)) = hook_input() else {
+        return 0;
+    };
+    // The percent is null early in a session. Fleet then stores null.
+    let percent = input["context_window"]["used_percentage"]
+        .as_f64()
+        .map(|used| used.round().clamp(0.0, 100.0) as u8);
+    // A context value that cannot be written must not stop the agent, so the error is dropped.
+    let _ = write_atomic(&dir, CONTEXT_FILE, &json!({ "percent": percent }).to_string());
+    0
 }
 
 /// Hook entry point, run as `fleet --hook` by Claude Code. Returns the process exit code.
 /// Problems end quietly with 0, so a hook never stops the agent.
 pub fn run_hook() -> i32 {
-    let Some(dir) = std::env::var_os("FLEET_RUN_DIR").map(PathBuf::from) else {
-        return 0;
-    };
-    let mut text = String::new();
-    if std::io::stdin().read_to_string(&mut text).is_err() {
-        return 0;
-    }
-    let Ok(input) = serde_json::from_str::<Value>(&text) else {
+    let Some((dir, input)) = hook_input() else {
         return 0;
     };
     let Some(state) = event_state(&input) else {
@@ -157,8 +197,8 @@ fn event_state(input: &Value) -> Option<RunState> {
                 RunState::Working
             }
         }
-        "Notification" => RunState::Waiting,
-        "Stop" => RunState::Done,
+        "Notification" | "PermissionRequest" => RunState::Waiting,
+        "Stop" | "StopFailure" | "Interrupt" => RunState::Done,
         _ => return None,
     };
     Some(state)
@@ -171,10 +211,7 @@ fn write_status(dir: &Path, state: RunState, session_id: &str) -> std::io::Resul
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_millis() as u64);
     let text = json!({ "state": state, "session_id": session_id, "updated_ms": updated_ms });
-    // The process id keeps two hook runs from sharing one temp file.
-    let tmp = dir.join(format!("status.{}.tmp", std::process::id()));
-    std::fs::write(&tmp, text.to_string())?;
-    std::fs::rename(tmp, dir.join(STATUS_FILE))
+    write_atomic(dir, STATUS_FILE, &text.to_string())
 }
 
 /// Prints the context brief as the SessionStart output that Claude Code adds to the session.
@@ -196,4 +233,11 @@ pub fn read_status(key: &str) -> Option<RunState> {
     let text = std::fs::read_to_string(run_dir(key).join(STATUS_FILE)).ok()?;
     let status: Value = serde_json::from_str(&text).ok()?;
     serde_json::from_value(status["state"].clone()).ok()
+}
+
+/// The context window percent a run's status line last reported, or None when unknown.
+pub fn read_context(key: &str) -> Option<u8> {
+    let text = std::fs::read_to_string(run_dir(key).join(CONTEXT_FILE)).ok()?;
+    let context: Value = serde_json::from_str(&text).ok()?;
+    serde_json::from_value(context["percent"].clone()).ok()
 }

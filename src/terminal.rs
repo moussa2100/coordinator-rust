@@ -155,7 +155,8 @@ impl EmbeddedTerminal {
         let _ = self.input.send(host::frame(host::KILL, &[]));
     }
 
-    fn send(&self, bytes: Vec<u8>) {
+    /// Writes raw bytes to the agent. No scroll reset or other handling.
+    pub(crate) fn send(&self, bytes: Vec<u8>) {
         let _ = self.input.send(host::frame(host::INPUT, &bytes));
     }
 

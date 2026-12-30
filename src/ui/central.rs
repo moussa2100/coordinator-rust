@@ -1,6 +1,7 @@
 //! The open session: the tab strip, the session's header, and its terminal (or its start-up state).
 
 use crate::app::{Action, AgentApp};
+use crate::hooks::RunState;
 use crate::tab::{Slot, Tab};
 use crate::ui::theme::{self, Palette, BODY_STRONG, LABEL, RADIUS_SM, TITLE};
 use crate::ui::{press, status, terminal_view};
@@ -28,7 +29,8 @@ pub fn view(s: &AgentApp, p: &Palette) -> El {
                             .color(p.text_tertiary)
                             .truncate(),
                     ),
-            ),
+            )
+            .children(run_controls(s, p, i, tab)),
     );
     col()
         .grow(1.0)
@@ -68,12 +70,34 @@ fn tab_chip(s: &AgentApp, p: &Palette, index: usize, tab: &Tab) -> El {
     if let Some(dot) = status::tab_badge(s, p, index) {
         chip = chip.child(dot);
     }
-    chip.child(
+    if s.unseen.contains(&tab.key) {
+        chip = chip.child(status::unseen_ring(p));
+    }
+    chip = chip.child(
         text(tab.title.as_str())
             .font(LABEL)
             .color(if active { p.text } else { p.text_secondary }),
-    )
-    .child(theme::icon_button(p, theme::icon::CLOSE).on_press(press(Action::Close(index))))
+    );
+    if let Some(pct) = s.run_context.get(&tab.key) {
+        chip = chip.child(
+            text(format!("{pct}%"))
+                .font(LABEL)
+                .color(if *pct >= 80 { p.warning } else { p.text_secondary }),
+        );
+    }
+    chip.child(theme::icon_button(p, theme::icon::CLOSE).on_press(press(Action::Close(index))))
+}
+
+/// Esc and Interrupt for the active tab while its agent is waiting or working. Empty otherwise.
+fn run_controls(s: &AgentApp, p: &Palette, index: usize, tab: &Tab) -> Vec<El> {
+    let busy = matches!(s.run_states.get(&tab.key), Some(RunState::Working | RunState::Waiting));
+    if !busy {
+        return Vec::new();
+    }
+    vec![
+        theme::ghost(p, "Esc").on_press(press(Action::TabEscape(index))),
+        theme::ghost(p, "Interrupt").on_press(press(Action::TabInterrupt(index))),
+    ]
 }
 
 /// What the terminal area shows: the agent, or a message with the action that fixes it.

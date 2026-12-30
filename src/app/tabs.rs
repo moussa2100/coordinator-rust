@@ -1,6 +1,6 @@
 //! Open tabs: starting and closing agents, activating tabs, and linking new sessions to tasks.
 
-use super::AgentApp;
+use super::{AgentApp, Page};
 use crate::hooks;
 use crate::paths::home_string;
 use crate::sessions::{self, SessionInfo};
@@ -44,14 +44,16 @@ impl AgentApp {
             }
         };
         self.active = Some(index);
-        self.show_board = false;
+        self.mark_tab_seen(index);
+        self.page = Page::Sessions;
         self.focus_pending = true;
         self.persist();
     }
 
     pub(crate) fn activate_tab(&mut self, index: usize) {
         self.active = Some(index);
-        self.show_board = false;
+        self.mark_tab_seen(index);
+        self.page = Page::Sessions;
         self.focus_pending = true;
         self.persist();
     }
@@ -70,9 +72,37 @@ impl AgentApp {
         self.open_tab(tab);
     }
 
+    /// Sends Esc to the tab's agent. It may stop the current turn.
+    pub(crate) fn tab_escape(&mut self, index: usize) {
+        self.send_byte(index, 0x1b);
+    }
+
+    /// Sends Ctrl+C to the tab's agent, which interrupts the current turn.
+    pub(crate) fn tab_interrupt(&mut self, index: usize) {
+        self.send_byte(index, 0x03);
+    }
+
+    /// Writes one control byte to the tab's live agent. Tabs that are not live are left alone.
+    fn send_byte(&self, index: usize, byte: u8) {
+        if let Some(Slot::Live(term)) = self.slots.get(index) {
+            term.send(vec![byte]);
+        }
+    }
+
     pub(crate) fn restart_tab(&mut self, index: usize) {
         if index < self.slots.len() {
             self.slots[index] = Slot::Idle;
+        }
+    }
+
+    /// Closes the tab at `index`. A tab whose agent is still running asks first, since closing it stops the agent.
+    /// Tabs without a running agent close at once.
+    pub(crate) fn request_close(&mut self, index: usize) {
+        let running = matches!(self.slots.get(index), Some(Slot::Live(term)) if !term.exited());
+        if running {
+            self.pending_close = Some(index);
+        } else {
+            self.close_tab(index);
         }
     }
 
@@ -97,6 +127,9 @@ impl AgentApp {
                 }
             })
         };
+        if let Some(a) = self.active {
+            self.mark_tab_seen(a);
+        }
         self.persist();
     }
 
