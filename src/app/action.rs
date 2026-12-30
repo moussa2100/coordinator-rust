@@ -13,6 +13,10 @@ pub enum Action {
     Open(usize),
     Activate(usize),
     Close(usize),
+    /// The user confirmed closing a running agent's tab.
+    ConfirmClose(usize),
+    /// The user backed out of closing a running agent's tab.
+    CancelClose,
     Restart(usize),
     ShowSessions,
     ShowBoard,
@@ -21,6 +25,10 @@ pub enum Action {
     BrowseProjectFolder,
     OpenProject(usize),
     RemoveProject(usize),
+    /// Pins a project, or unpins it when it is pinned.
+    TogglePin(i64),
+    /// Archives a project, or restores it when the flag is false.
+    SetProjectArchived(i64, bool),
     /// Opens the editor for a new task in this column. Nothing is written until Create.
     NewTask(Status),
     SetStatus(i64, Status),
@@ -90,7 +98,12 @@ impl AgentApp {
             Action::New => self.new_session(),
             Action::Open(i) => self.open_session(i),
             Action::Activate(i) => self.activate_tab(i),
-            Action::Close(i) => self.close_tab(i),
+            Action::Close(i) => self.request_close(i),
+            Action::ConfirmClose(i) => {
+                self.pending_close = None;
+                self.close_tab(i);
+            }
+            Action::CancelClose => self.pending_close = None,
             Action::Restart(i) => self.restart_tab(i),
             Action::ShowSessions => self.page = Page::Sessions,
             Action::ShowBoard => {
@@ -103,6 +116,8 @@ impl AgentApp {
             Action::BrowseProjectFolder => self.browse_project_folder(),
             Action::OpenProject(i) => self.open_project(i),
             Action::RemoveProject(i) => self.remove_project(i),
+            Action::TogglePin(id) => self.toggle_pin(id),
+            Action::SetProjectArchived(id, archived) => self.set_project_archived(id, archived),
             Action::NewTask(status) => self.open_new_task(status),
             Action::SetStatus(id, status) => self.set_status(id, status),
             Action::DraftStatus(status) => {

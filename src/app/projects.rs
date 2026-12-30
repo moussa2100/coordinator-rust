@@ -8,6 +8,7 @@ impl AgentApp {
     /// Re-reads the project list and the counts shown on the Projects page.
     pub(crate) fn reload_projects(&mut self) {
         self.projects = self.db.projects().unwrap_or_default();
+        self.archived_projects = self.db.archived_projects().unwrap_or_default();
         self.reload_project_stats();
     }
 
@@ -91,6 +92,31 @@ impl AgentApp {
                 self.status = format!("Removed project {}.", project.name);
             }
             Err(e) => self.project_error = Some(format!("Could not remove project: {e}")),
+        }
+    }
+
+    /// Pins a project, or unpins it when it is already pinned. Then re-reads the list.
+    pub(crate) fn toggle_pin(&mut self, id: i64) {
+        let pinned = self.projects.iter().any(|p| p.id == id && p.pinned);
+        match self.db.set_project_pinned(id, !pinned) {
+            Ok(()) => self.reload_projects(),
+            Err(e) => self.project_error = Some(format!("Could not pin project: {e}")),
+        }
+    }
+
+    /// Archives a project, or restores it when `archived` is false. Archiving the open project closes it, like removing it.
+    pub(crate) fn set_project_archived(&mut self, id: i64, archived: bool) {
+        match self.db.set_project_archived(id, archived) {
+            Ok(()) => {
+                self.reload_projects();
+                if archived && self.active_project.as_ref().is_some_and(|a| a.id == id) {
+                    self.active_project = None;
+                    self.new_cwd = home_string();
+                    self.refresh();
+                }
+                self.reload_tasks();
+            }
+            Err(e) => self.project_error = Some(format!("Could not update project: {e}")),
         }
     }
 

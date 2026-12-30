@@ -31,13 +31,31 @@ pub fn view(s: &AgentApp, p: &Palette) -> El {
     if let Some(err) = s.project_error.as_deref() {
         body = body.child(text(err).font(LABEL).color(p.danger).wrap());
     }
-    body.child(stat_tiles(s, p)).child(
+    body = body.child(stat_tiles(s, p)).child(
         col()
             .w_full()
             .gap(8.0)
             .child(theme::caption(p, &format!("Saved projects ({})", s.projects.len())))
             .children(cards),
-    )
+    );
+    if !s.archived_projects.is_empty() {
+        body = body.child(archived_list(s, p));
+    }
+    body
+}
+
+/// The archived projects, under their own caption. Each has a Restore button.
+fn archived_list(s: &AgentApp, p: &Palette) -> El {
+    let rows: Vec<El> = s
+        .archived_projects
+        .iter()
+        .map(|project| card::archived_view(p, project))
+        .collect();
+    col()
+        .w_full()
+        .gap(8.0)
+        .child(theme::caption(p, &format!("Archived ({})", s.archived_projects.len())))
+        .children(rows)
 }
 
 /// Four totals over every project: projects, tasks, tasks in progress and tasks done.

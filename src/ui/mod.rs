@@ -2,6 +2,7 @@
 
 pub mod board;
 pub mod central;
+pub mod close_confirm;
 pub mod palette;
 pub mod projects;
 pub mod search;
@@ -50,6 +51,11 @@ pub fn view(s: &AgentApp, _cx: &mut Cx<AgentApp>) -> El {
     if s.palette_open {
         root = root.child(overlay(&p, palette::panel(s, &p), |s: &mut AgentApp| {
             s.apply(Action::PaletteClose)
+        }));
+    }
+    if s.pending_close.is_some() {
+        root = root.child(overlay(&p, close_confirm::panel(s, &p), |s: &mut AgentApp| {
+            s.apply(Action::CancelClose)
         }));
     }
     root

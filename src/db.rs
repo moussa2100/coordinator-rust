@@ -9,6 +9,10 @@ pub struct Project {
     pub id: i64,
     pub name: String,
     pub path: String,
+    /// Pinned projects are listed first.
+    pub pinned: bool,
+    /// Archived projects leave the main list but keep their tasks.
+    pub archived: bool,
 }
 
 /// Counts for one project: its tasks by status, and the sessions linked to them.
@@ -200,7 +204,7 @@ const SCHEMA: &str = "
 
 /// Schema changes after the first release, in order. Each runs once, in its own transaction.
 /// `PRAGMA user_version` records how many have run, so an ALTER is never repeated.
-const MIGRATIONS: [&str; 3] = ["
+const MIGRATIONS: [&str; 4] = ["
     ALTER TABLE tasks ADD COLUMN description TEXT NOT NULL DEFAULT '';
     ALTER TABLE tasks ADD COLUMN prompt TEXT NOT NULL DEFAULT '';
     ALTER TABLE tasks ADD COLUMN jira_ticket TEXT NOT NULL DEFAULT '';
@@ -237,6 +241,10 @@ const MIGRATIONS: [&str; 3] = ["
         name TEXT NOT NULL,
         body TEXT NOT NULL
     );
+", "
+    -- Pinned projects are listed first. Archived projects leave the main list.
+    ALTER TABLE projects ADD COLUMN pinned INTEGER NOT NULL DEFAULT 0;
+    ALTER TABLE projects ADD COLUMN archived INTEGER NOT NULL DEFAULT 0;
 "];
 
 impl Database {
@@ -252,6 +260,8 @@ impl Database {
     fn init(mut conn: Connection) -> rusqlite::Result<Self> {
         // Off by default in SQLite. Needed so deleting a project removes its tasks.
         conn.execute_batch("PRAGMA foreign_keys = ON;")?;
+        // Write-ahead log: readers do not block the writer, so the app and the command line can share the file.
+        conn.pragma_update(None, "journal_mode", "WAL")?;
         // The app and the command line can write at the same time; wait instead of failing.
         conn.busy_timeout(std::time::Duration::from_secs(5))?;
         conn.execute_batch(SCHEMA)?;
@@ -259,19 +269,45 @@ impl Database {
         Ok(Self { conn })
     }
 
-    /// All projects, sorted by name.
+    /// The projects that are not archived. Pinned ones first, then by name.
     pub fn projects(&self) -> rusqlite::Result<Vec<Project>> {
-        let mut stmt = self
-            .conn
-            .prepare("SELECT id, name, path FROM projects ORDER BY name COLLATE NOCASE, id")?;
-        let rows = stmt.query_map([], |r| {
+        self.list_projects(false)
+    }
+
+    /// The archived projects, pinned first, then by name.
+    pub fn archived_projects(&self) -> rusqlite::Result<Vec<Project>> {
+        self.list_projects(true)
+    }
+
+    /// Reads the projects with this archived flag, in list order.
+    fn list_projects(&self, archived: bool) -> rusqlite::Result<Vec<Project>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, name, path, pinned, archived FROM projects WHERE archived = ?1 ORDER BY pinned DESC, name COLLATE NOCASE, id",
+        )?;
+        let rows = stmt.query_map(params![archived], |r| {
             Ok(Project {
                 id: r.get(0)?,
                 name: r.get(1)?,
                 path: r.get(2)?,
+                pinned: r.get(3)?,
+                archived: r.get(4)?,
             })
         })?;
         rows.collect()
+    }
+
+    /// Pins or unpins a project.
+    pub fn set_project_pinned(&self, id: i64, pinned: bool) -> rusqlite::Result<()> {
+        self.conn
+            .execute("UPDATE projects SET pinned = ?1 WHERE id = ?2", params![pinned, id])?;
+        Ok(())
+    }
+
+    /// Archives a project, or restores it when `archived` is false. Its tasks are kept either way.
+    pub fn set_project_archived(&self, id: i64, archived: bool) -> rusqlite::Result<()> {
+        self.conn
+            .execute("UPDATE projects SET archived = ?1 WHERE id = ?2", params![archived, id])?;
+        Ok(())
     }
 
     pub fn add_project(&self, name: &str, path: &str) -> rusqlite::Result<Project> {
@@ -283,6 +319,8 @@ impl Database {
             id: self.conn.last_insert_rowid(),
             name: name.to_string(),
             path: path.to_string(),
+            pinned: false,
+            archived: false,
         })
     }
 

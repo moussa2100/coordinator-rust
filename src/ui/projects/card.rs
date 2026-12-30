@@ -25,6 +25,9 @@ pub fn view(s: &AgentApp, p: &Palette, index: usize, project: &Project) -> El {
     let mut head = row().w_full().gap(8.0).center_y().child(
         el().grow(1.0).min_w(0.0).child(text(project.name.as_str()).font(BODY_STRONG).color(p.text).truncate()),
     );
+    if project.pinned {
+        head = head.child(text("Pinned").font(LABEL).color(p.accent));
+    }
     if is_current {
         head = head.child(text("Current").font(LABEL).color(p.success));
     }
@@ -41,9 +44,32 @@ pub fn view(s: &AgentApp, p: &Palette, index: usize, project: &Project) -> El {
                 .gap(6.0)
                 .center_y()
                 .child(theme::ghost(p, "Open board").on_press(press(Action::OpenProject(index))))
+                .child(theme::ghost(p, if project.pinned { "Unpin" } else { "Pin" }).on_press(press(Action::TogglePin(project.id))))
+                .child(theme::ghost(p, "Archive").on_press(press(Action::SetProjectArchived(project.id, true))))
                 .child(el().grow(1.0))
                 .child(theme::danger_text(p, "Remove").on_press(press(Action::RemoveProject(index)))),
         )
+}
+
+/// One archived project in the Archived section: its name and folder, with a Restore button.
+pub fn archived_view(p: &Palette, project: &Project) -> El {
+    theme::card(p)
+        .child(
+            row()
+                .w_full()
+                .gap(8.0)
+                .center_y()
+                .child(
+                    el().grow(1.0).min_w(0.0).child(
+                        text(project.name.as_str())
+                            .font(BODY_STRONG)
+                            .color(p.text_secondary)
+                            .truncate(),
+                    ),
+                )
+                .child(theme::ghost(p, "Restore").on_press(press(Action::SetProjectArchived(project.id, false)))),
+        )
+        .child(theme::detail(p, project.path.as_str()).truncate())
 }
 
 /// A bar split by task status, each part as wide as its share of the tasks. An empty track when there are none.

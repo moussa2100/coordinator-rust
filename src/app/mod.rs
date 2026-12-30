@@ -59,6 +59,8 @@ pub struct AgentApp {
     pub(crate) projects: Vec<Project>,
     /// The project opened last. None means the home folder.
     pub(crate) active_project: Option<Project>,
+    /// Archived projects, shown under their own caption on the Projects page.
+    pub(crate) archived_projects: Vec<Project>,
     /// Counts per project for the Projects page. Re-read when that page is shown.
     pub(crate) project_stats: HashMap<i64, ProjectSummary>,
     pub(crate) new_project_name: TextEdit,
@@ -100,6 +102,8 @@ pub struct AgentApp {
     pub(crate) run_context: HashMap<String, u8>,
     /// The last task change the undo bar can reverse, if any.
     pub(crate) pending_undo: Option<PendingUndo>,
+    /// The tab whose running agent is waiting for the user to confirm its close.
+    pub(crate) pending_close: Option<usize>,
     /// Text in the board search box.
     pub(crate) board_search: TextEdit,
     /// Whether the command palette is open.
@@ -144,6 +148,7 @@ impl AgentApp {
             ),
         };
         let projects = db.projects().unwrap_or_default();
+        let archived_projects = db.archived_projects().unwrap_or_default();
         let project_stats = db.project_summaries().unwrap_or_default();
         let last_id = db.last_project_id().ok().flatten();
         let active_project = last_id.and_then(|id| projects.iter().find(|p| p.id == id).cloned());
@@ -171,6 +176,7 @@ impl AgentApp {
             tabs_path,
             db,
             projects,
+            archived_projects,
             active_project,
             project_stats,
             new_project_name: TextEdit::new(""),
@@ -196,6 +202,7 @@ impl AgentApp {
             unseen: HashSet::new(),
             run_context: HashMap::new(),
             pending_undo: None,
+            pending_close: None,
             board_search: TextEdit::new(""),
             palette_open: false,
             palette_query: TextEdit::new(""),
@@ -244,7 +251,7 @@ impl AgentApp {
 
     /// Whether a dialog is over the window. Typed text and paste then go to the dialog, not the terminal.
     pub(crate) fn overlay_open(&self) -> bool {
-        self.task_detail.is_some() || self.palette_open
+        self.task_detail.is_some() || self.palette_open || self.pending_close.is_some()
     }
 
     /// The open tab's terminal, when its agent is running.

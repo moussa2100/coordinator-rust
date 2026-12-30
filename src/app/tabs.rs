@@ -95,6 +95,17 @@ impl AgentApp {
         }
     }
 
+    /// Closes the tab at `index`. A tab whose agent is still running asks first, since closing it stops the agent.
+    /// Tabs without a running agent close at once.
+    pub(crate) fn request_close(&mut self, index: usize) {
+        let running = matches!(self.slots.get(index), Some(Slot::Live(term)) if !term.exited());
+        if running {
+            self.pending_close = Some(index);
+        } else {
+            self.close_tab(index);
+        }
+    }
+
     pub(crate) fn close_tab(&mut self, index: usize) {
         if index >= self.tabs.len() {
             return;
