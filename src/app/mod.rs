@@ -5,6 +5,7 @@ mod launch;
 mod page;
 mod projects;
 mod runs;
+mod sessions_load;
 mod tabs;
 mod tasks;
 
@@ -12,13 +13,14 @@ pub use action::Action;
 pub use page::Page;
 pub use tasks::{TaskDraft, TaskRow};
 use tasks::PendingUndo;
+use sessions_load::SessionLoad;
 
 use crate::db::{Database, Project, ProjectSummary, PromptTemplate};
 use crate::usage::UsageCache;
 use crate::hooks::RunState;
 use crate::paths::{app_dir, db_path, home_string, store_path};
 use crate::search::SearchState;
-use crate::sessions::{self, Agent, SessionInfo};
+use crate::sessions::{Agent, SessionInfo};
 use crate::store;
 use crate::tab::{Slot, Tab};
 use crate::terminal::EmbeddedTerminal;
@@ -114,6 +116,8 @@ pub struct AgentApp {
     pub(crate) sidebar_width: f32,
     /// True when the sidebar is collapsed to its icon rail.
     pub(crate) sidebar_collapsed: bool,
+    /// The session list being read in the background, if a read is running.
+    pub(crate) session_load: Option<SessionLoad>,
 }
 
 impl AgentApp {
@@ -200,6 +204,7 @@ impl AgentApp {
             usage: UsageCache::default(),
             sidebar_width: crate::ui::theme::SIDEBAR_W,
             sidebar_collapsed: false,
+            session_load: None,
         };
         app.refresh();
         app.reload_tasks();
@@ -207,18 +212,6 @@ impl AgentApp {
             app.persist();
         }
         app
-    }
-
-    /// Reloads the session list for the agent and folder currently selected. Fleet names replace transcript names.
-    pub(crate) fn refresh(&mut self) {
-        let mut sessions = sessions::list_sessions(self.agent, &self.new_cwd);
-        let names = self.db.session_names().unwrap_or_default();
-        for s in &mut sessions {
-            if let Some(name) = names.get(&(s.agent.key().to_string(), s.id.clone())) {
-                s.name = name.clone();
-            }
-        }
-        self.sessions = sessions;
     }
 
     /// Saves a Fleet name for a session. The transcript file is not changed.
@@ -353,6 +346,7 @@ impl AgentApp {
         changed |= self.check_db_changes();
         changed |= self.tick_undo();
         changed |= self.poll_usage();
+        changed |= self.poll_sessions();
         let searching = self.search.running;
         self.poll_search();
         changed |= searching;
