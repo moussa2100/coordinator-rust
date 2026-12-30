@@ -1,7 +1,7 @@
 //! Left panel: a floating card with the navigation, the agent and task pickers, search,
 //! and the session list. With a task selected, the list shows that task's linked sessions.
 
-use crate::app::{Action, AgentApp, TaskRow};
+use crate::app::{Action, AgentApp, Page, TaskRow};
 use crate::db::TaskSession;
 use crate::hooks::RunState;
 use crate::sessions::{Agent, SessionInfo};
@@ -48,9 +48,9 @@ fn rail(s: &AgentApp, p: &Palette) -> El {
         .padding(8.0)
         .gap(6.0)
         .child(rail_item(p, icon::SIDEBAR, "Show sidebar", false, Action::ToggleSidebar))
-        .child(rail_item(p, icon::TERMINAL, "Sessions", !s.show_board, Action::ShowSessions))
-        .child(rail_item(p, icon::KANBAN, "Board", s.show_board, Action::ShowBoard))
-        .child(rail_item(p, icon::FOLDER, "Projects", s.show_projects, Action::ShowProjects))
+        .child(rail_item(p, icon::TERMINAL, "Sessions", s.page == Page::Sessions, Action::ShowSessions))
+        .child(rail_item(p, icon::KANBAN, "Board", s.page == Page::Board, Action::ShowBoard))
+        .child(rail_item(p, icon::FOLDER, "Projects", s.page == Page::Projects, Action::ShowProjects))
 }
 
 /// One icon in the collapsed rail. The label is shown as a tooltip.
@@ -149,9 +149,9 @@ fn nav(s: &AgentApp, p: &Palette) -> El {
     col()
         .w_full()
         .gap(2.0)
-        .child(nav_item(p, icon::TERMINAL, "Sessions", s.sessions.len(), !s.show_board, Action::ShowSessions))
-        .child(nav_item(p, icon::KANBAN, "Board", s.task_rows.len(), s.show_board, Action::ShowBoard))
-        .child(nav_item(p, icon::FOLDER, "Projects", s.projects.len(), s.show_projects, Action::ShowProjects))
+        .child(nav_item(p, icon::TERMINAL, "Sessions", s.sessions.len(), s.page == Page::Sessions, Action::ShowSessions))
+        .child(nav_item(p, icon::KANBAN, "Board", s.task_rows.len(), s.page == Page::Board, Action::ShowBoard))
+        .child(nav_item(p, icon::FOLDER, "Projects", s.projects.len(), s.page == Page::Projects, Action::ShowProjects))
 }
 
 /// One navigation row: an icon, the label and a count. The active row has the accent tint.

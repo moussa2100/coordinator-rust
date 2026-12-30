@@ -1,12 +1,19 @@
 //! Projects: saved folders, and the one open at a time that sets the working folder.
 
-use super::AgentApp;
+use super::{AgentApp, Page};
 use crate::paths::home_string;
 use std::path::Path;
 
 impl AgentApp {
+    /// Re-reads the project list and the counts shown on the Projects page.
     pub(crate) fn reload_projects(&mut self) {
         self.projects = self.db.projects().unwrap_or_default();
+        self.reload_project_stats();
+    }
+
+    /// Re-reads the task and session counts of every project.
+    pub(crate) fn reload_project_stats(&mut self) {
+        self.project_stats = self.db.project_summaries().unwrap_or_default();
     }
 
     /// Label for the current folder: the open project, or the home folder when none is open.
@@ -17,13 +24,15 @@ impl AgentApp {
         }
     }
 
-    pub(crate) fn show_projects_window(&mut self) {
-        self.show_projects = true;
+    /// Opens the Projects page with the current list and counts.
+    pub(crate) fn show_projects_page(&mut self) {
+        self.page = Page::Projects;
         self.project_error = None;
+        self.reload_projects();
     }
 
     /// Makes a project the open one. Its folder becomes the default for new sessions,
-    /// and the choice is saved so the next launch opens it.
+    /// and the choice is saved so the next launch opens it. The project's board opens.
     pub(crate) fn open_project(&mut self, index: usize) {
         let Some(project) = self.projects.get(index).cloned() else {
             return;
@@ -34,7 +43,7 @@ impl AgentApp {
         };
         self.new_cwd = project.path.clone();
         self.active_project = Some(project);
-        self.show_projects = false;
+        self.page = Page::Board;
         self.reload_tasks();
         self.refresh();
     }

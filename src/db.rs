@@ -11,6 +11,33 @@ pub struct Project {
     pub path: String,
 }
 
+/// Counts for one project: its tasks by status, and the sessions linked to them.
+/// Built by `Database::project_summaries`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ProjectSummary {
+    /// Task counts, in the order of `Status::ALL`.
+    tasks: [usize; 5],
+    /// Sessions linked to the project's tasks. A session linked to two tasks counts once.
+    pub sessions: usize,
+}
+
+impl ProjectSummary {
+    /// The position of a status in `tasks`.
+    fn slot(status: Status) -> usize {
+        Status::ALL.iter().position(|s| *s == status).unwrap_or(0)
+    }
+
+    /// How many of the project's tasks have this status.
+    pub fn count(&self, status: Status) -> usize {
+        self.tasks[Self::slot(status)]
+    }
+
+    /// How many tasks the project has, whatever their status.
+    pub fn total(&self) -> usize {
+        self.tasks.iter().sum()
+    }
+}
+
 /// Task status. It changes only when the user moves a task, never from session activity.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Status {
@@ -291,6 +318,34 @@ impl Database {
             )
             .optional()?;
         Ok(value.and_then(|v| v.parse().ok()))
+    }
+
+    /// Task counts by status and linked session counts, for each project that has either.
+    /// A project with neither is missing from the map.
+    pub fn project_summaries(&self) -> rusqlite::Result<HashMap<i64, ProjectSummary>> {
+        let mut out: HashMap<i64, ProjectSummary> = HashMap::new();
+        let mut stmt = self
+            .conn
+            .prepare("SELECT project_id, status, COUNT(*) FROM tasks GROUP BY project_id, status")?;
+        let rows = stmt.query_map([], |r| {
+            Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, i64>(2)?))
+        })?;
+        for row in rows {
+            let (project_id, status, n) = row?;
+            let slot = ProjectSummary::slot(Status::from_db(&status));
+            out.entry(project_id).or_default().tasks[slot] += n as usize;
+        }
+        let mut stmt = self.conn.prepare(
+            "SELECT t.project_id, COUNT(DISTINCT ts.agent || ':' || ts.session_id)
+             FROM task_sessions ts JOIN tasks t ON t.id = ts.task_id
+             GROUP BY t.project_id",
+        )?;
+        let rows = stmt.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)))?;
+        for row in rows {
+            let (project_id, n) = row?;
+            out.entry(project_id).or_default().sessions = n as usize;
+        }
+        Ok(out)
     }
 
     pub fn tasks(&self, project_id: i64) -> rusqlite::Result<Vec<Task>> {

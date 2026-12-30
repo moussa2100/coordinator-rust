@@ -2,16 +2,18 @@
 
 mod action;
 mod launch;
+mod page;
 mod projects;
 mod runs;
 mod tabs;
 mod tasks;
 
 pub use action::Action;
+pub use page::Page;
 pub use tasks::{TaskDraft, TaskRow};
 use tasks::PendingUndo;
 
-use crate::db::{Database, Project, PromptTemplate};
+use crate::db::{Database, Project, ProjectSummary, PromptTemplate};
 use crate::usage::UsageCache;
 use crate::hooks::RunState;
 use crate::paths::{app_dir, db_path, home_string, store_path};
@@ -55,13 +57,14 @@ pub struct AgentApp {
     pub(crate) projects: Vec<Project>,
     /// The project opened last. None means the home folder.
     pub(crate) active_project: Option<Project>,
-    pub(crate) show_projects: bool,
+    /// Counts per project for the Projects page. Re-read when that page is shown.
+    pub(crate) project_stats: HashMap<i64, ProjectSummary>,
     pub(crate) new_project_name: TextEdit,
     pub(crate) new_project_path: TextEdit,
     pub(crate) project_error: Option<String>,
     pub(crate) task_rows: Vec<TaskRow>,
-    /// True while the board fills the content area, instead of the open terminal.
-    pub(crate) show_board: bool,
+    /// The page that fills the content area.
+    pub(crate) page: Page,
     /// The task whose editor is open. Its edits stay here until Save.
     pub(crate) task_detail: Option<TaskDraft>,
     /// Tags used by any task, for the tag autocomplete.
@@ -137,6 +140,7 @@ impl AgentApp {
             ),
         };
         let projects = db.projects().unwrap_or_default();
+        let project_stats = db.project_summaries().unwrap_or_default();
         let last_id = db.last_project_id().ok().flatten();
         let active_project = last_id.and_then(|id| projects.iter().find(|p| p.id == id).cloned());
         let new_cwd = active_project
@@ -164,12 +168,12 @@ impl AgentApp {
             db,
             projects,
             active_project,
-            show_projects: false,
+            project_stats,
             new_project_name: TextEdit::new(""),
             new_project_path: TextEdit::new(""),
             project_error: None,
             task_rows: Vec::new(),
-            show_board: false,
+            page: Page::Sessions,
             task_detail: None,
             known_tags: Vec::new(),
             tag_filter: None,
@@ -247,7 +251,7 @@ impl AgentApp {
 
     /// Whether a dialog is over the window. Typed text and paste then go to the dialog, not the terminal.
     pub(crate) fn overlay_open(&self) -> bool {
-        self.show_projects || self.task_detail.is_some() || self.palette_open
+        self.task_detail.is_some() || self.palette_open
     }
 
     /// The open tab's terminal, when its agent is running.
@@ -371,6 +375,9 @@ impl AgentApp {
         }
         self.last_db_check = Instant::now();
         self.reload_tasks();
+        if self.page == Page::Projects {
+            self.reload_project_stats();
+        }
         self.poll_launch_requests();
         self.prompt_templates = self.db.prompt_templates().unwrap_or_default();
         true

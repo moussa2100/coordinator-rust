@@ -1,6 +1,6 @@
 //! Open tabs: starting and closing agents, activating tabs, and linking new sessions to tasks.
 
-use super::AgentApp;
+use super::{AgentApp, Page};
 use crate::hooks;
 use crate::paths::home_string;
 use crate::sessions::{self, SessionInfo};
@@ -45,7 +45,7 @@ impl AgentApp {
         };
         self.active = Some(index);
         self.mark_tab_seen(index);
-        self.show_board = false;
+        self.page = Page::Sessions;
         self.focus_pending = true;
         self.persist();
     }
@@ -53,7 +53,7 @@ impl AgentApp {
     pub(crate) fn activate_tab(&mut self, index: usize) {
         self.active = Some(index);
         self.mark_tab_seen(index);
-        self.show_board = false;
+        self.page = Page::Sessions;
         self.focus_pending = true;
         self.persist();
     }

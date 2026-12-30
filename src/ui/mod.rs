@@ -3,7 +3,7 @@
 pub mod board;
 pub mod central;
 pub mod palette;
-pub mod project_window;
+pub mod projects;
 pub mod search;
 pub mod sidebar;
 pub mod status;
@@ -13,7 +13,7 @@ pub mod terminal_view;
 pub mod theme;
 pub mod toolbar;
 
-use crate::app::{Action, AgentApp};
+use crate::app::{Action, AgentApp, Page};
 use rune::{col, el, row, text, Cursor, Cx, Drag, El, KeyEvent, Phase, Tx};
 use theme::{Palette, GUTTER, LABEL, RADIUS_LG, STATUSBAR_H};
 
@@ -42,11 +42,6 @@ pub fn view(s: &AgentApp, _cx: &mut Cx<AgentApp>) -> El {
                 .child(sheet(s, &p)),
         )
         .child(statusbar(s, &p));
-    if s.show_projects {
-        root = root.child(overlay(&p, project_window::panel(s, &p), |s: &mut AgentApp| {
-            s.apply(Action::CloseProjects)
-        }));
-    }
     if s.task_detail.is_some() {
         root = root.child(overlay(&p, task_detail::panel(s, &p), |s: &mut AgentApp| {
             s.apply(Action::CloseTaskDetail)
@@ -76,12 +71,12 @@ fn resize_handle(s: &AgentApp, p: &Palette) -> El {
     })
 }
 
-/// The main area: the toolbar over either the board or the open session.
+/// The main area: the toolbar over the open session, the board or the projects page.
 fn sheet(s: &AgentApp, p: &Palette) -> El {
-    let body = if s.show_board {
-        board::view(s, p)
-    } else {
-        central::view(s, p)
+    let body = match s.page {
+        Page::Sessions => central::view(s, p),
+        Page::Board => board::view(s, p),
+        Page::Projects => projects::view(s, p),
     };
     col()
         .grow(1.0)

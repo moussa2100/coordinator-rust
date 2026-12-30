@@ -1,6 +1,6 @@
 //! Everything the UI can ask the app to do. Views attach these to presses; `apply` runs them.
 
-use super::AgentApp;
+use super::{AgentApp, Page};
 use crate::db::Status;
 use crate::sessions::Agent;
 use crate::tab::Tab;
@@ -17,7 +17,6 @@ pub enum Action {
     ShowSessions,
     ShowBoard,
     ShowProjects,
-    CloseProjects,
     AddProject,
     BrowseProjectFolder,
     OpenProject(usize),
@@ -93,14 +92,13 @@ impl AgentApp {
             Action::Activate(i) => self.activate_tab(i),
             Action::Close(i) => self.close_tab(i),
             Action::Restart(i) => self.restart_tab(i),
-            Action::ShowSessions => self.show_board = false,
+            Action::ShowSessions => self.page = Page::Sessions,
             Action::ShowBoard => {
-                self.show_board = true;
+                self.page = Page::Board;
                 self.task_error = None;
                 self.reload_tasks();
             }
-            Action::ShowProjects => self.show_projects_window(),
-            Action::CloseProjects => self.show_projects = false,
+            Action::ShowProjects => self.show_projects_page(),
             Action::AddProject => self.add_project(),
             Action::BrowseProjectFolder => self.browse_project_folder(),
             Action::OpenProject(i) => self.open_project(i),
