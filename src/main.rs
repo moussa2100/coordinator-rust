@@ -44,7 +44,6 @@ fn main() {
     rune::set_app_icon(APP_ICON).expect("assets/fleet-icon.png is a valid image");
 
     let spec = AppSpec {
-        fonts: &[ui::theme::ICON_FONT],
         poll: Some(app::poll),
         ..AppSpec::new("Fleet", (1280.0, 760.0), AgentApp::new, ui::view)
     };

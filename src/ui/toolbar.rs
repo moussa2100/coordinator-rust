@@ -21,9 +21,8 @@ pub fn view(s: &AgentApp, p: &Palette) -> El {
                 .child(text(title).font(TITLE).color(p.text))
                 .child(text(s.project_label()).font(LABEL).color(p.text_tertiary).truncate()),
         )
-        .child(theme::ghost(p, "Projects").on_press(press(Action::ShowProjects)))
         .child(
-            theme::primary(p, format!("New {} session", s.agent.label()))
+            theme::primary_icon(p, theme::icon::PLUS, &format!("New {} session", s.agent.label()))
                 .on_press(press(Action::New)),
         )
 }

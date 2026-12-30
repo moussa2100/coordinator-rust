@@ -107,6 +107,10 @@ pub struct AgentApp {
     pub(crate) prompt_templates: Vec<PromptTemplate>,
     /// Token totals of transcripts, read in the background.
     pub(crate) usage: UsageCache,
+    /// Width of the sidebar in points. The drag handle beside it changes this.
+    pub(crate) sidebar_width: f32,
+    /// True when the sidebar is collapsed to its icon rail.
+    pub(crate) sidebar_collapsed: bool,
 }
 
 impl AgentApp {
@@ -190,6 +194,8 @@ impl AgentApp {
             palette_index: 0,
             prompt_templates: Vec::new(),
             usage: UsageCache::default(),
+            sidebar_width: crate::ui::theme::SIDEBAR_W,
+            sidebar_collapsed: false,
         };
         app.refresh();
         app.reload_tasks();

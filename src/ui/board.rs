@@ -5,7 +5,7 @@ use crate::app::{Action, AgentApp, TaskRow};
 use crate::db::Status;
 use crate::ui::theme::{self, icon, Palette, BODY, BODY_STRONG, LABEL, RADIUS_LG, TITLE};
 use crate::ui::{press, tag_field};
-use rune::{col, el, row, text, text_input, El, Key, KeyEvent, Mods, ScrollSpec, Tx};
+use rune::{col, el, row, text, text_input, El, Icon, Key, KeyEvent, Mods, ScrollSpec, Tx};
 
 /// Width of one status column on the board, in points.
 const COLUMN_W: f32 = 230.0;
@@ -91,7 +91,7 @@ fn in_filter(row: &TaskRow, tag: Option<&str>) -> bool {
 }
 
 /// The icon shown with a status name in the column headers.
-fn status_icon(status: Status) -> &'static str {
+fn status_icon(status: Status) -> &'static Icon {
     match status {
         Status::Planned => icon::PLANNED,
         Status::Todo => icon::TODO,

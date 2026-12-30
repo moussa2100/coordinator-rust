@@ -23,7 +23,19 @@ pub fn field(s: &AgentApp, p: &Palette) -> El {
         .w_full()
         .gap(6.0)
         .center_y()
-        .child(theme::input_line(p, input).grow(1.0))
+        .child(
+            theme::input_line(
+                p,
+                row()
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .gap(8.0)
+                    .center_y()
+                    .child(theme::icon(theme::icon::SEARCH, 14.0, p.text_tertiary))
+                    .child(input),
+            )
+            .grow(1.0),
+        )
         .child(theme::ghost(p, "Find").on_press(submit_search))
         .child(theme::icon_button(p, theme::icon::CLOSE).on_press(press(Action::SearchClear)))
 }

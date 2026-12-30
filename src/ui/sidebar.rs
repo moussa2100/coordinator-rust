@@ -8,13 +8,16 @@ use crate::sessions::{Agent, SessionInfo};
 use crate::tab::Tab;
 use crate::ui::theme::{self, icon, Palette, BODY, BODY_STRONG, CONTROL_H, LABEL, NAV_H, RADIUS_MD, TITLE};
 use crate::ui::{press, search, status};
-use rune::{col, el, row, text, Color, El, ScrollSpec};
+use rune::{col, el, row, text, Color, El, Icon, ScrollSpec};
 use std::time::SystemTime;
 
 pub fn view(s: &AgentApp, p: &Palette) -> El {
+    if s.sidebar_collapsed {
+        return rail(s, p);
+    }
     col()
         .key("sidebar")
-        .w(theme::SIDEBAR_W)
+        .w(s.sidebar_width)
         .h_full()
         .min_h(0.0)
         .radius(14.0)
@@ -32,6 +35,40 @@ pub fn view(s: &AgentApp, p: &Palette) -> El {
         .child(summary(s, p))
 }
 
+/// The collapsed sidebar: an icon rail with the expand button and the three navigation icons.
+fn rail(s: &AgentApp, p: &Palette) -> El {
+    col()
+        .key("sidebar")
+        .w(theme::SIDEBAR_RAIL_W)
+        .h_full()
+        .min_h(0.0)
+        .radius(14.0)
+        .fill(p.sidebar)
+        .border(1.0, p.border_subtle)
+        .padding(8.0)
+        .gap(6.0)
+        .child(rail_item(p, icon::SIDEBAR, "Show sidebar", false, Action::ToggleSidebar))
+        .child(rail_item(p, icon::TERMINAL, "Sessions", !s.show_board, Action::ShowSessions))
+        .child(rail_item(p, icon::KANBAN, "Board", s.show_board, Action::ShowBoard))
+        .child(rail_item(p, icon::FOLDER, "Projects", s.show_projects, Action::ShowProjects))
+}
+
+/// One icon in the collapsed rail. The label is shown as a tooltip.
+fn rail_item(p: &Palette, glyph: &'static Icon, label: &str, active: bool, action: Action) -> El {
+    el()
+        .w_full()
+        .h(NAV_H)
+        .radius(RADIUS_MD)
+        .center()
+        .fill(if active { p.accent_soft } else { Color::TRANSPARENT })
+        .hover_fill(p.control)
+        .focusable(true)
+        .role("button")
+        .help(label.to_owned())
+        .on_press(press(action))
+        .child(theme::icon(glyph, 18.0, if active { p.accent } else { p.text_secondary }))
+}
+
 fn brand(p: &Palette) -> El {
     row()
         .w_full()
@@ -46,6 +83,8 @@ fn brand(p: &Palette) -> El {
                 .child(text("F").font(BODY_STRONG).color(Color::WHITE)),
         )
         .child(text("Fleet").font(TITLE).color(p.text))
+        .child(el().grow(1.0))
+        .child(theme::icon_button(p, icon::SIDEBAR).help("Hide sidebar").on_press(press(Action::ToggleSidebar)))
 }
 
 /// The "Needs you" section above the navigation: open tabs whose run waits for an answer, or
@@ -110,16 +149,18 @@ fn nav(s: &AgentApp, p: &Palette) -> El {
     col()
         .w_full()
         .gap(2.0)
-        .child(nav_item(p, "Sessions", s.sessions.len(), !s.show_board, Action::ShowSessions))
-        .child(nav_item(p, "Board", s.task_rows.len(), s.show_board, Action::ShowBoard))
+        .child(nav_item(p, icon::TERMINAL, "Sessions", s.sessions.len(), !s.show_board, Action::ShowSessions))
+        .child(nav_item(p, icon::KANBAN, "Board", s.task_rows.len(), s.show_board, Action::ShowBoard))
+        .child(nav_item(p, icon::FOLDER, "Projects", s.projects.len(), s.show_projects, Action::ShowProjects))
 }
 
-fn nav_item(p: &Palette, label: &str, count: usize, active: bool, action: Action) -> El {
+/// One navigation row: an icon, the label and a count. The active row has the accent tint.
+fn nav_item(p: &Palette, glyph: &'static Icon, label: &str, count: usize, active: bool, action: Action) -> El {
     row()
         .w_full()
         .h(NAV_H)
         .px(10.0)
-        .gap(8.0)
+        .gap(10.0)
         .center_y()
         .radius(RADIUS_MD)
         .fill(if active { p.accent_soft } else { Color::TRANSPARENT })
@@ -127,6 +168,7 @@ fn nav_item(p: &Palette, label: &str, count: usize, active: bool, action: Action
         .focusable(true)
         .role("button")
         .on_press(press(action))
+        .child(theme::icon(glyph, 16.0, if active { p.accent } else { p.text_secondary }))
         .child(
             el().grow(1.0).min_w(0.0).child(
                 text(label)
@@ -134,7 +176,15 @@ fn nav_item(p: &Palette, label: &str, count: usize, active: bool, action: Action
                     .color(if active { p.text } else { p.text_secondary }),
             ),
         )
-        .child(text(count.to_string()).font(LABEL).color(p.text_tertiary))
+        .child(
+            el()
+                .px(7.0)
+                .h(18.0)
+                .radius(9.0)
+                .center()
+                .fill(p.control)
+                .child(text(count.to_string()).font(LABEL).color(p.text_tertiary)),
+        )
 }
 
 /// Segmented chips for the agents. Picking one changes the session list and the New button.
@@ -170,10 +220,11 @@ fn task_picker(s: &AgentApp, p: &Palette) -> El {
             el().grow(1.0).min_w(0.0).child(
                 text(title).font(BODY).color(p.text).truncate(),
             ),
-        );
+        )
+        .child(theme::icon(icon::CARET_DOWN, 14.0, p.text_tertiary));
     let mut head = row().w_full().gap(6.0).center_y().child(picker);
     if s.selected_task.is_some() {
-        head = head.child(theme::icon_button(p, icon::CLEAR).on_press(press(Action::SelectTask(None))));
+        head = head.child(theme::icon_button(p, icon::CLOSE).on_press(press(Action::SelectTask(None))));
     }
     let mut section = col()
         .w_full()

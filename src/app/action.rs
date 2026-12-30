@@ -65,6 +65,8 @@ pub enum Action {
     BoardSearchClear,
     /// Closes the command palette.
     PaletteClose,
+    /// Shows the sidebar, or collapses it to its icon rail.
+    ToggleSidebar,
     /// Runs the palette entry at this index of the current list.
     PalettePick(usize),
     /// Fills the task editor's brief from the template with this id.
@@ -141,6 +143,7 @@ impl AgentApp {
             Action::UndoPending => self.undo_pending(),
             Action::BoardSearchClear => self.board_search.clear(),
             Action::PaletteClose => self.palette_open = false,
+            Action::ToggleSidebar => self.sidebar_collapsed = !self.sidebar_collapsed,
             Action::PalettePick(i) => self.palette_pick(i),
             Action::ApplyTemplate(id) => self.apply_template(id),
             Action::SaveTemplate => self.save_template(),

@@ -14,7 +14,7 @@ pub mod theme;
 pub mod toolbar;
 
 use crate::app::{Action, AgentApp};
-use rune::{col, el, row, text, Cx, El, KeyEvent, Tx};
+use rune::{col, el, row, text, Cursor, Cx, Drag, El, KeyEvent, Phase, Tx};
 use theme::{Palette, GUTTER, LABEL, RADIUS_LG, STATUSBAR_H};
 
 /// Builds the whole window from the app state.
@@ -36,8 +36,9 @@ pub fn view(s: &AgentApp, _cx: &mut Cx<AgentApp>) -> El {
                 .w_full()
                 .grow(1.0)
                 .min_h(0.0)
-                .gap(GUTTER)
+                .gap(0.0)
                 .child(sidebar::view(s, &p))
+                .child(resize_handle(s, &p))
                 .child(sheet(s, &p)),
         )
         .child(statusbar(s, &p));
@@ -57,6 +58,22 @@ pub fn view(s: &AgentApp, _cx: &mut Cx<AgentApp>) -> El {
         }));
     }
     root
+}
+
+/// The strip between the sidebar and the content. Dragging it sets the sidebar width.
+/// Collapsed, the strip is only spacing.
+fn resize_handle(s: &AgentApp, p: &Palette) -> El {
+    let grip = el().w(2.0).h(48.0).radius(1.0).fill(p.border);
+    let handle = el().w(GUTTER).h_full().center().hit().child(grip);
+    if s.sidebar_collapsed {
+        return handle;
+    }
+    handle.cursor(Cursor::ResizeEw).on_drag(|s: &mut AgentApp, d: &mut Drag, _tx: &mut Tx| {
+        if d.phase == Phase::Down {
+            d.data = s.sidebar_width;
+        }
+        s.sidebar_width = (d.data + d.dx).clamp(theme::SIDEBAR_MIN_W, theme::SIDEBAR_MAX_W);
+    })
 }
 
 /// The main area: the toolbar over either the board or the open session.
